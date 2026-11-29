@@ -11,6 +11,9 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using WifiPriority.Models;
@@ -19,9 +22,9 @@ namespace WifiPriority.Services
 {
     /// <summary>
     /// 校园网自动认证服务（WPF 版，与 Tauri 版 campus_auth.rs 功能完全一致）：
-    ///  - 默认「隐藏 WebView2 自动填表」：认证完成后立刻关闭窗口释放内存；
+    ///  - 默认「隐藏 WebView2 自动填表」：兼容隐藏窗口 0×0 布局、非标准按钮与协议勾选，并实时回传诊断日志；
     ///  - 可选「HTTP 直连」：原生 HttpClient 毫秒级发包，零 WebView 开销；
-    ///  - 「内置浏览器登录并自动抓取凭证」：注入 Hook 捕获账号、密码、表单选择器与真实登录请求并保存。
+    ///  - 「内置浏览器登录并自动抓取凭证」与「可视化测试」：自带顶部地址栏（前进/后退/刷新/输入链接/设为认证链接）。
     /// </summary>
     public sealed class CampusAuthService
     {
@@ -108,10 +111,10 @@ namespace WifiPriority.Services
                 _runCts = new CancellationTokenSource();
                 ct = _runCts.Token;
             }
-            Task.Run(() => RunAuthAsync(cfg, ifIndex, reason, retry, manual: false, ct));
+            Task.Run(() => RunAuthAsync(cfg, ifIndex, reason, retry, manual: false, visible: false, ct));
         }
 
-        public void TriggerManual()
+        public void TriggerManual(bool visible = false)
         {
             CampusAuthConfig cfg;
             CancellationToken ct;
@@ -127,21 +130,23 @@ namespace WifiPriority.Services
                 ct = _runCts.Token;
             }
             int ifIndex = GetCurrentIfIndex();
-            Task.Run(() => RunAuthAsync(cfg, ifIndex, "手动测试认证", 0, manual: true, ct));
+            string reason = visible ? "可视化测试认证" : "手动测试认证";
+            Task.Run(() => RunAuthAsync(cfg, ifIndex, reason, 0, manual: true, visible: visible, ct));
         }
 
-        async Task RunAuthAsync(CampusAuthConfig cfg, int ifIndex, string reason, int retry, bool manual, CancellationToken ct)
+        async Task RunAuthAsync(CampusAuthConfig cfg, int ifIndex, string reason, int retry, bool manual, bool visible, CancellationToken ct)
         {
+            bool keepVisibleOnFail = false;
             try
             {
-                if (cfg.Mode == "Http" && string.IsNullOrWhiteSpace(cfg.HttpUrl))
+                if (cfg.Mode == "Http" && !visible && string.IsNullOrWhiteSpace(cfg.HttpUrl))
                 {
                     string m = "HTTP 直连模式未填写认证接口 URL，请先配置或使用“内置登录并抓取凭证”";
                     EmitStatus("failed", m, retry);
                     Log?.Invoke("校园网认证：" + m);
                     return;
                 }
-                if (cfg.Mode != "Http" && (string.IsNullOrEmpty(cfg.Username) || string.IsNullOrEmpty(cfg.Password)))
+                if ((cfg.Mode != "Http" || visible) && (string.IsNullOrEmpty(cfg.Username) || string.IsNullOrEmpty(cfg.Password)))
                 {
                     string m = "未填写校园网账号或密码";
                     EmitStatus("failed", m, retry);
@@ -150,16 +155,16 @@ namespace WifiPriority.Services
                 }
 
                 var sw = Stopwatch.StartNew();
-                string modeLabel = cfg.Mode == "Http" ? "HTTP 直连" : "自动填表";
+                string modeLabel = cfg.Mode == "Http" && !visible ? "HTTP 直连" : (visible ? "可视化自动填表" : "自动填表");
                 string startMsg = retry > 1
                     ? $"正在进行校园网认证（{modeLabel}，第 {retry} 次重试）…"
                     : $"正在进行校园网认证（{modeLabel}，{reason}）…";
                 EmitStatus("authenticating", startMsg, retry);
                 Log?.Invoke("校园网认证：" + startMsg);
 
-                (bool ok, string detail) res = cfg.Mode == "Http"
+                (bool ok, string detail) res = cfg.Mode == "Http" && !visible
                     ? await RunHttpAuthAsync(cfg, ifIndex, ct)
-                    : await RunWebViewAuthAsync(cfg, ifIndex, manual, ct);
+                    : await RunWebViewAuthAsync(cfg, ifIndex, manual, visible, ct);
 
                 if (res.ok)
                 {
@@ -170,6 +175,7 @@ namespace WifiPriority.Services
                 }
                 else
                 {
+                    if (visible) keepVisibleOnFail = true;
                     string msg = $"认证未通过：{res.detail}（保持连接，{Math.Max(5, Math.Min(300, cfg.RetryIntervalSec))} 秒后自动重试）";
                     EmitStatus("failed", msg, retry);
                     Log?.Invoke("校园网认证：" + msg);
@@ -184,13 +190,154 @@ namespace WifiPriority.Services
             finally
             {
                 _busy = false;
-                CloseHiddenWindow();
+                if (!keepVisibleOnFail) CloseHiddenWindow();
             }
         }
 
-        // ---------------- 模式 A：隐藏 WebView2 自动填表 ----------------
+        // ---------------- 公共浏览器窗口构建（带顶部地址栏、前进/后退/刷新/设为认证链接） ----------------
 
-        async Task<(bool, string)> RunWebViewAuthAsync(CampusAuthConfig cfg, int ifIndex, bool manual, CancellationToken ct)
+        (Window Win, WebView2 Wv, TextBlock Tip) CreateBrowserWindow(string title, string initialUrl, string tipText, bool visible)
+        {
+            var wv = new WebView2();
+            var tip = new TextBlock
+            {
+                Text = tipText,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
+                Foreground = new SolidColorBrush(Color.FromRgb(154, 165, 184)),
+                FontSize = 12,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+
+            Window win;
+            if (!visible)
+            {
+                win = new Window
+                {
+                    Title = title,
+                    Width = 960,
+                    Height = 680,
+                    Left = -32000,
+                    Top = -32000,
+                    ShowInTaskbar = false,
+                    WindowStyle = WindowStyle.None,
+                    ShowActivated = false,
+                    Opacity = 0,
+                    Content = wv
+                };
+                return (win, wv, tip);
+            }
+
+            var urlBox = new TextBox
+            {
+                Text = initialUrl,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(8, 4, 8, 4),
+                Height = 30,
+                Background = new SolidColorBrush(Color.FromRgb(18, 22, 31)),
+                Foreground = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(64, 74, 96)),
+                CaretBrush = Brushes.White
+            };
+
+            Button MakeBtn(string text, bool accent = false) => new Button
+            {
+                Content = text,
+                Height = 30,
+                Padding = new Thickness(10, 0, 10, 0),
+                Margin = new Thickness(0, 0, 6, 0),
+                Background = accent ? new SolidColorBrush(Color.FromRgb(10, 108, 255)) : new SolidColorBrush(Color.FromRgb(45, 52, 68)),
+                Foreground = Brushes.White,
+                BorderBrush = accent ? Brushes.Transparent : new SolidColorBrush(Color.FromRgb(70, 80, 102)),
+                Cursor = Cursors.Hand
+            };
+
+            var btnBack = MakeBtn("←");
+            var btnFwd = MakeBtn("→");
+            var btnRel = MakeBtn("↻");
+            var btnGo = MakeBtn("前往", accent: true);
+            var btnSave = MakeBtn("设为认证链接");
+
+            Action navigate = () =>
+            {
+                string u = (urlBox.Text ?? "").Trim();
+                if (u.Length == 0) return;
+                u = NormalizeUrl(u);
+                urlBox.Text = u;
+                try { wv.CoreWebView2?.Navigate(u); } catch { }
+            };
+
+            btnBack.Click += (_, __) => { try { if (wv.CoreWebView2?.CanGoBack == true) wv.CoreWebView2.GoBack(); } catch { } };
+            btnFwd.Click += (_, __) => { try { if (wv.CoreWebView2?.CanGoForward == true) wv.CoreWebView2.GoForward(); } catch { } };
+            btnRel.Click += (_, __) => { try { wv.CoreWebView2?.Reload(); } catch { } };
+            btnGo.Click += (_, __) => navigate();
+            urlBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) navigate(); };
+            btnSave.Click += (_, __) =>
+            {
+                string cur = wv.Source?.ToString() ?? urlBox.Text?.Trim() ?? "";
+                if (cur.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    var c = _s.CampusAuth ?? (_s.CampusAuth = new CampusAuthConfig());
+                    c.PortalUrl = cur;
+                    c.Sanitize();
+                    SettingsStore.Save(_s);
+                    tip.Text = "已保存为固定认证链接";
+                    tip.Foreground = new SolidColorBrush(Color.FromRgb(61, 220, 151));
+                    Log?.Invoke($"校园网认证：已将认证链接设为 {cur}");
+                    SettingsCaptured?.Invoke();
+                }
+            };
+
+            wv.SourceChanged += (_, __) =>
+            {
+                if (!urlBox.IsKeyboardFocused && wv.Source != null)
+                    urlBox.Text = wv.Source.ToString();
+            };
+
+            var barGrid = new Grid { Background = new SolidColorBrush(Color.FromRgb(30, 35, 46)) };
+            barGrid.Margin = new Thickness(0);
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var leftBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8, 6, 4, 6) };
+            leftBtns.Children.Add(btnBack);
+            leftBtns.Children.Add(btnFwd);
+            leftBtns.Children.Add(btnRel);
+            Grid.SetColumn(leftBtns, 0);
+
+            urlBox.Margin = new Thickness(0, 6, 6, 6);
+            Grid.SetColumn(urlBox, 1);
+
+            var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 8, 6) };
+            rightBtns.Children.Add(btnGo);
+            rightBtns.Children.Add(btnSave);
+            rightBtns.Children.Add(tip);
+            Grid.SetColumn(rightBtns, 2);
+
+            barGrid.Children.Add(leftBtns);
+            barGrid.Children.Add(urlBox);
+            barGrid.Children.Add(rightBtns);
+
+            var dock = new DockPanel();
+            DockPanel.SetDock(barGrid, Dock.Top);
+            dock.Children.Add(barGrid);
+            dock.Children.Add(wv);
+
+            win = new Window
+            {
+                Title = title,
+                Width = 1000,
+                Height = 720,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Content = dock
+            };
+            return (win, wv, tip);
+        }
+
+        // ---------------- 模式 A：WebView2 自动填表 ----------------
+
+        async Task<(bool, string)> RunWebViewAuthAsync(CampusAuthConfig cfg, int ifIndex, bool manual, bool visible, CancellationToken ct)
         {
             string url = string.IsNullOrWhiteSpace(cfg.PortalUrl) ? DefaultProbeUrl : NormalizeUrl(cfg.PortalUrl);
             string js = BuildAutofillJs(cfg);
@@ -201,47 +348,50 @@ namespace WifiPriority.Services
                 try
                 {
                     try { _hiddenWin?.Close(); } catch { }
-                    var wv = new WebView2();
-                    var win = new Window
-                    {
-                        Title = "校园网自动认证",
-                        Width = 900,
-                        Height = 640,
-                        Left = -32000,
-                        Top = -32000,
-                        ShowInTaskbar = false,
-                        WindowStyle = WindowStyle.None,
-                        ShowActivated = false,
-                        Opacity = 0,
-                        Content = wv
-                    };
+                    var (win, wv, _) = CreateBrowserWindow(
+                        visible ? "校园网自动填表测试" : "校园网自动认证",
+                        url,
+                        "正在自动填表…",
+                        visible);
                     _hiddenWin = win;
                     win.Show();
+                    if (visible) win.Activate();
                     var env = await CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
                     await wv.EnsureCoreWebView2Async(env);
+                    wv.CoreWebView2.WebMessageReceived += (_, e) =>
+                    {
+                        try
+                        {
+                            var p = JsonSerializer.Deserialize<CapturePayload>(e.TryGetWebMessageAsString());
+                            if (p != null && p.kind == "log" && !string.IsNullOrWhiteSpace(p.logMsg))
+                                Log?.Invoke("校园网认证[页面]：" + p.logMsg);
+                        }
+                        catch { }
+                    };
                     await wv.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(js);
                     wv.CoreWebView2.Navigate(url);
                     readyTcs.TrySetResult(null);
                 }
                 catch (Exception ex)
                 {
-                    readyTcs.TrySetResult("创建后台 WebView2 失败（请确认已安装 Edge WebView2 运行时）：" + ex.Message);
+                    readyTcs.TrySetResult("创建 WebView2 失败（请确认已安装 Edge WebView2 运行时）：" + ex.Message);
                 }
             }));
 
             string initErr = await readyTcs.Task;
             if (initErr != null) return (false, initErr);
 
-            // 等待填表提交并轮询公网连通性（最长 10 秒）
-            var deadline = DateTime.UtcNow.AddSeconds(10);
-            try { await Task.Delay(1200, ct); } catch { return (false, "已取消"); }
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            try { await Task.Delay(1400, ct); } catch { return (false, "已取消"); }
             while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
             {
                 if (!manual && !StillOnCampus(cfg)) return (false, "已切换到其他网络，取消本次认证");
                 if (await CheckWanAsync(ifIndex)) return (true, "公网已连通");
                 try { await Task.Delay(900, ct); } catch { return (false, "已取消"); }
             }
-            return (false, "已提交表单但公网仍未连通（可尝试“内置登录并抓取凭证”或检查账号密码）");
+            return (false, visible
+                ? "15 秒内公网未连通，已保留测试窗口供你查看原因"
+                : "已提交表单但公网仍未连通（请点“可视化测试”查看页面情况，或检查日志）");
         }
 
         // ---------------- 模式 B：HTTP 直连认证 ----------------
@@ -295,7 +445,7 @@ namespace WifiPriority.Services
             if (kw.Length > 0 && respText.Contains(kw, StringComparison.Ordinal))
                 return (true, $"HTTP {code}，匹配关键字“{kw}”");
 
-            for (int i = 0; i < 3 && !ct.IsCancellationRequested; i++)
+            for (int i = 0; i < 4 && !ct.IsCancellationRequested; i++)
             {
                 if (await CheckWanAsync(ifIndex)) return (true, $"HTTP {code}，公网已连通");
                 try { await Task.Delay(800, ct); } catch { break; }
@@ -313,7 +463,7 @@ namespace WifiPriority.Services
                 : (!string.IsNullOrWhiteSpace(cfg.PortalUrl) ? cfg.PortalUrl.Trim() : DefaultProbeUrl);
             string url = NormalizeUrl(rawUrl);
 
-            EmitStatus("capturing", "请在弹出的窗口中登录校园网，系统将自动抓取凭证…", 0);
+            EmitStatus("capturing", "请在弹出的窗口中输入认证链接并登录，系统将自动抓取凭证…", 0);
             Log?.Invoke($"校园网认证：已打开内置登录抓取窗口（{url}）");
 
             Application.Current?.Dispatcher.BeginInvoke(new Action(async () =>
@@ -321,15 +471,11 @@ namespace WifiPriority.Services
                 try
                 {
                     try { _captureWin?.Close(); } catch { }
-                    var wv = new WebView2();
-                    var win = new Window
-                    {
-                        Title = "校园网登录 — 登录成功后自动抓取凭证",
-                        Width = 980,
-                        Height = 680,
-                        WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                        Content = wv
-                    };
+                    var (win, wv, tip) = CreateBrowserWindow(
+                        "校园网登录 — 登录成功后自动抓取凭证",
+                        url,
+                        "输入网址或直接登录，自动抓取凭证",
+                        visible: true);
                     _captureWin = win;
                     bool capturedAny = false;
                     var cts = new CancellationTokenSource();
@@ -347,12 +493,14 @@ namespace WifiPriority.Services
                             if (ApplyCapturedJson(json))
                             {
                                 capturedAny = true;
+                                tip.Text = "已抓取凭证！";
+                                tip.Foreground = new SolidColorBrush(Color.FromRgb(61, 220, 151));
                                 _ = Task.Run(async () =>
                                 {
                                     int ifIdx = GetCurrentIfIndex();
                                     for (int i = 0; i < 8 && !cts.IsCancellationRequested; i++)
                                     {
-                                        await Task.Delay(800, cts.Token);
+                                        await Task.Delay(900, cts.Token);
                                         if (capturedAny && await CheckWanAsync(ifIdx))
                                         {
                                             Log?.Invoke("校园网认证：检测到已联网，自动关闭抓取窗口");
@@ -388,15 +536,7 @@ namespace WifiPriority.Services
             {
                 try
                 {
-                    var wv = new WebView2();
-                    var win = new Window
-                    {
-                        Title = "校园网认证页面",
-                        Width = 980,
-                        Height = 680,
-                        WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                        Content = wv
-                    };
+                    var (win, wv, _) = CreateBrowserWindow("校园网认证页面", url, "可在顶部输入网址或点“设为认证链接”", visible: true);
                     win.Show();
                     win.Activate();
                     var env = await CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
@@ -412,6 +552,8 @@ namespace WifiPriority.Services
 
         class CapturePayload
         {
+            public string kind { get; set; }
+            public string logMsg { get; set; }
             public string portalUrl { get; set; }
             public string username { get; set; }
             public string password { get; set; }
@@ -425,16 +567,30 @@ namespace WifiPriority.Services
             public string httpBody { get; set; }
         }
 
+        static bool IsProbeUrl(string u)
+        {
+            string low = (u ?? "").ToLowerInvariant();
+            return low.Contains("msftconnecttest.com") || low.Contains("msftncsi.com") || low.Contains("generate_204");
+        }
+
         bool ApplyCapturedJson(string json)
         {
             var p = JsonSerializer.Deserialize<CapturePayload>(json);
             if (p == null) return false;
+            if (p.kind == "log")
+            {
+                if (!string.IsNullOrWhiteSpace(p.logMsg)) Log?.Invoke("校园网认证[页面]：" + p.logMsg);
+                return false;
+            }
             var (ip, _) = GetIfaceIpMac(GetCurrentIfIndex());
             var c = _s.CampusAuth ?? (_s.CampusAuth = new CampusAuthConfig());
             bool updated = false;
             var parts = new System.Collections.Generic.List<string>();
 
-            if (!string.IsNullOrWhiteSpace(p.portalUrl) && p.portalUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(c.PortalUrl))
+            if (!string.IsNullOrWhiteSpace(p.portalUrl)
+                && p.portalUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                && !IsProbeUrl(p.portalUrl)
+                && !string.Equals(c.PortalUrl, p.portalUrl.Trim(), StringComparison.Ordinal))
             {
                 c.PortalUrl = p.portalUrl.Trim();
                 updated = true;
@@ -460,7 +616,7 @@ namespace WifiPriority.Services
                 if (!string.IsNullOrWhiteSpace(p.httpMethod))
                     c.HttpMethod = p.httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) ? "GET" : "POST";
                 if (!string.IsNullOrWhiteSpace(p.httpContentType)) c.HttpContentType = p.httpContentType.Trim();
-                if (p.httpHeaders != null) c.HttpHeaders = p.httpHeaders.Trim();
+                if (!string.IsNullOrWhiteSpace(p.httpHeaders)) c.HttpHeaders = p.httpHeaders.Trim();
                 if (p.httpBody != null) c.HttpBody = Parameterize(p.httpBody, c.Username, c.Password, ip);
                 parts.Add($"请求模板 {c.HttpMethod} {c.HttpUrl}");
                 updated = true;
@@ -475,7 +631,7 @@ namespace WifiPriority.Services
             if (updated)
             {
                 SettingsStore.Save(_s);
-                string msg = "已自动抓取凭证：" + (parts.Count > 0 ? string.Join("，", parts) : "已更新页面表单信息");
+                string msg = "已自动抓取凭证：" + (parts.Count > 0 ? string.Join("，", parts) : "已更新认证页地址与表单信息");
                 EmitStatus("ok", msg, 0);
                 Log?.Invoke("校园网认证：" + msg);
                 SettingsCaptured?.Invoke();
@@ -607,15 +763,27 @@ namespace WifiPriority.Services
     pSel: {JsStr(cfg.PassSelector)},
     sSel: {JsStr(cfg.SubmitSelector)}
   }};
-  function isVisible(el) {{
+  function logPage(msg) {{
+    try {{
+      if (window.chrome && window.chrome.webview)
+        window.chrome.webview.postMessage(JSON.stringify({{ kind: 'log', logMsg: msg }}));
+    }} catch (e) {{}}
+  }}
+  function isNotHidden(el) {{
     if (!el) return false;
+    if ((el.type || '').toLowerCase() === 'hidden') return false;
+    if (el.disabled) return false;
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  }}
+  function isVisuallyShown(el) {{
+    if (!isNotHidden(el)) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }}
   function setVal(el, val) {{
     if (!el) return;
+    try {{ el.focus(); }} catch (e) {{}}
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set) desc.set.call(el, val);
@@ -624,29 +792,39 @@ namespace WifiPriority.Services
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
   }}
+  function clickEl(el) {{
+    if (!el) return;
+    try {{ el.focus(); }} catch (e) {{}}
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach((ev) => {{
+      try {{ el.dispatchEvent(new MouseEvent(ev, {{ bubbles: true, cancelable: true, view: window }})); }} catch (e) {{}}
+    }});
+    try {{ if (typeof el.click === 'function') el.click(); }} catch (e) {{}}
+  }}
   function findPass() {{
     if (CFG.pSel) {{ const el = document.querySelector(CFG.pSel); if (el) return el; }}
     const all = Array.from(document.querySelectorAll('input[type=""password""]'));
-    return all.find(isVisible) || all[0] || null;
+    return all.find(isVisuallyShown) || all.find(isNotHidden) || all[0] || null;
   }}
   function findUser(passEl) {{
     if (CFG.uSel) {{ const el = document.querySelector(CFG.uSel); if (el) return el; }}
     const all = Array.from(document.querySelectorAll('input')).filter(i => {{
       const t = (i.type || 'text').toLowerCase();
-      return (t === 'text' || t === 'tel' || t === 'email' || t === '') && !i.disabled && !i.readOnly && isVisible(i);
+      return (t === 'text' || t === 'tel' || t === 'email' || t === '') && !i.readOnly && isNotHidden(i);
     }});
+    const vis = all.filter(isVisuallyShown);
+    const pool = vis.length > 0 ? vis : all;
     const kw = /user|account|login|ddddd|uid|name|学号|账号|用户|手机/i;
-    const hit = all.find(i => kw.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')));
+    const hit = pool.find(i => kw.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')));
     if (hit) return hit;
     if (passEl) {{
-      const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+      const inputs = Array.from(document.querySelectorAll('input')).filter(isNotHidden);
       const idx = inputs.indexOf(passEl);
       for (let i = idx - 1; i >= 0; i--) {{
         const t = (inputs[i].type || 'text').toLowerCase();
         if (t === 'text' || t === 'tel' || t === 'email' || t === '') return inputs[i];
       }}
     }}
-    return all[0] || null;
+    return pool[0] || null;
   }}
   function selectIsp() {{
     if (!CFG.isp) return;
@@ -661,38 +839,63 @@ namespace WifiPriority.Services
       }}
     }}
     for (const el of Array.from(document.querySelectorAll('label, input[type=""radio""], button, span, a, div'))) {{
-      if (el.children.length > 2 || !isVisible(el)) continue;
+      if (el.children.length > 2 || !isNotHidden(el)) continue;
       const txt = (el.textContent || el.value || '').trim().toLowerCase();
-      if (txt && txt.length <= 20 && txt.includes(kw)) {{ el.click(); return; }}
+      if (txt && txt.length <= 20 && txt.includes(kw)) {{ clickEl(el); return; }}
+    }}
+  }}
+  function checkAgreement() {{
+    for (const cb of Array.from(document.querySelectorAll('input[type=""checkbox""]'))) {{
+      if (cb.checked || !isNotHidden(cb)) continue;
+      const label = (cb.parentElement && cb.parentElement.textContent) || '';
+      if (/同意|协议|条款|agree|terms/i.test(label)) clickEl(cb);
     }}
   }}
   function findSubmit(passEl) {{
     if (CFG.sSel) {{ const el = document.querySelector(CFG.sSel); if (el) return el; }}
     const kw = /登录|登陆|认证|连接|上网|login|sign\s*in|connect|submit/i;
-    const cands = Array.from(document.querySelectorAll('button, input[type=""submit""], input[type=""button""], a')).filter(isVisible);
-    const hit = cands.find(el => kw.test((el.textContent || el.value || el.id || el.name || '').trim()));
+    const cands = Array.from(document.querySelectorAll('button, input[type=""submit""], input[type=""button""], a, div[onclick], span[onclick], [role=""button""]')).filter(isNotHidden);
+    const vis = cands.filter(isVisuallyShown);
+    const pool = vis.length > 0 ? vis : cands;
+    const hit = pool.find(el => {{
+      const txt = (el.textContent || el.value || el.id || el.name || el.className || '').trim();
+      return txt.length <= 40 && kw.test(txt);
+    }});
     if (hit) return hit;
-    const sub = cands.find(el => el.type === 'submit');
+    const sub = pool.find(el => el.type === 'submit');
     if (sub) return sub;
-    if (passEl && passEl.form) return passEl.form.querySelector('button, input[type=""submit""]');
+    if (passEl && passEl.form) return passEl.form.querySelector('button, input[type=""submit""], input[type=""button""]');
     return null;
   }}
   let tries = 0;
+  let submits = 0;
   function attempt() {{
-    if (window.__wpSubmitted) return;
     tries++;
     const pEl = findPass();
     const uEl = findUser(pEl);
     if (uEl && pEl) {{
+      submits++;
       setVal(uEl, CFG.user);
       setVal(pEl, CFG.pass);
       selectIsp();
+      checkAgreement();
       const btn = findSubmit(pEl);
-      window.__wpSubmitted = true;
-      setTimeout(() => {{ if (btn) btn.click(); else if (pEl.form) pEl.form.submit(); }}, 350);
+      logPage('已定位表单（' + location.hostname + '），账号框=' + (uEl.id || uEl.name || uEl.tagName) + '，按钮=' + (btn ? (btn.id || btn.name || (btn.textContent || btn.value || '').trim().slice(0, 12)) : '回车/表单提交') + '（第 ' + submits + ' 次提交）');
+      setTimeout(() => {{
+        if (btn) clickEl(btn);
+        else {{
+          pEl.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }}));
+          if (pEl.form) {{ try {{ if (pEl.form.requestSubmit) pEl.form.requestSubmit(); else pEl.form.submit(); }} catch (e) {{}} }}
+        }}
+      }}, 350);
+      if (submits < 2) setTimeout(attempt, 3200);
       return;
     }}
-    if (tries < 14) setTimeout(attempt, 500);
+    if (tries === 6) {{
+      const cnt = document.querySelectorAll('input').length;
+      logPage('页面 ' + location.href + ' 暂未找到账号/密码框（当前共 ' + cnt + ' 个 input）');
+    }}
+    if (tries < 18) setTimeout(attempt, 500);
   }}
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(attempt, 400));
   else setTimeout(attempt, 400);
@@ -704,6 +907,7 @@ namespace WifiPriority.Services
   const PRE_USER = {JsStr(preUser)};
   const PRE_PASS = {JsStr(prePass)};
   const state = {{
+    kind: 'capture',
     portalUrl: location.href,
     username: PRE_USER || '',
     password: PRE_PASS || '',
@@ -731,6 +935,7 @@ namespace WifiPriority.Services
   }}
   function report() {{
     state.portalUrl = location.href;
+    if (!state.httpHeaders && location.href.startsWith('http')) state.httpHeaders = 'Referer: ' + location.href;
     try {{
       if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(state));
     }} catch (e) {{}}
@@ -756,7 +961,7 @@ namespace WifiPriority.Services
     else if (t === 'text' || t === 'tel' || t === 'email' || t === '') {{ state.username = el.value; state.userSelector = cssPath(el); }}
   }}, true);
   document.addEventListener('click', (e) => {{
-    const el = e.target && e.target.closest ? e.target.closest('button, input[type=""submit""], input[type=""button""], a') : null;
+    const el = e.target && e.target.closest ? e.target.closest('button, input[type=""submit""], input[type=""button""], a, div[onclick], span[onclick], [role=""button""]') : null;
     if (!el) return;
     const txt = (el.textContent || el.value || '').trim();
     if (/登录|登陆|认证|连接|上网|login|sign|connect|submit/i.test(txt) || el.type === 'submit') {{

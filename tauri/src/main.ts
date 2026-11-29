@@ -86,6 +86,7 @@ const TEMPLATE = `
         <div class="btns mt12">
           <button class="accent" id="btn-ca-capture">内置登录并抓取凭证</button>
           <button id="btn-ca-test">立即测试认证</button>
+          <button id="btn-ca-test-vis">可视化测试（弹窗观察）</button>
           <button id="btn-ca-portal">打开认证页</button>
         </div>
         <div class="sub hint">推荐使用“内置登录并抓取凭证”：在弹出的窗口里登录一次校园网，软件会自动记录账号、密码（DPAPI 加密保存）、表单选择器与 HTTP 登录请求模板。</div>
@@ -762,7 +763,8 @@ function wire(): void {
       renderCampusAuthStatus();
     }
   });
-  $('#btn-ca-test').addEventListener('click', () => void api.campusAuthTest());
+  $('#btn-ca-test').addEventListener('click', () => void api.campusAuthTest(false));
+  $('#btn-ca-test-vis').addEventListener('click', () => void api.campusAuthTest(true));
   $('#btn-ca-portal').addEventListener('click', async () => {
     try {
       await api.campusAuthOpenPortal();

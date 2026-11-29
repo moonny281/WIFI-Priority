@@ -1,7 +1,8 @@
 //! 校园网自动认证模块（Tauri 版）：
 //!  - 支持「隐藏 WebView2 自动填表」（默认，通用含 JS 加密/动态参数的校园网）与「HTTP 直连」（毫秒级，零 WebView）；
-//!  - 支持「内置浏览器登录并自动抓取凭证」：注入 Hook 自动捕获账号、密码、表单选择器与真实登录 HTTP 请求，自动生成模板并保存；
-//!  - 与链路监视（link.rs）协同：校园网未认证或中途下线时自动认证并定时重试，不标记不可用、不回落低优先级，
+//!  - 支持「可视化测试认证」与「内置浏览器登录并自动抓取凭证」（带顶部地址栏、前进后退刷新、一键设为认证链接）；
+//!  - 注入脚本实时回传诊断日志（找到的输入框、按钮、点击结果），并兼容隐藏窗口 0×0 布局、非标准按钮与协议勾选；
+//!  - 与链路监视（link.rs）协同：校园网未认证或中途下线时自动认证并定时重试，不判死、不回落低优先级，
 //!    仅当更高优先级网络（如手机热点）出现时才由决策器切换过去。
 
 use crate::link;
@@ -18,14 +19,15 @@ use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder, 
 
 const AUTH_WIN_LABEL: &str = "campus-auth-hidden";
 const CAPTURE_WIN_LABEL: &str = "campus-auth-capture";
+const PORTAL_WIN_LABEL: &str = "campus-auth-view";
 const DEFAULT_PROBE_URL: &str = "http://www.msftconnecttest.com/redirect";
 
 #[derive(Debug)]
 pub enum AuthReq {
     /// 链路监视检测到指定校园网「网关通但公网不通」时自动触发（受重试间隔约束）
     Auto { ssid: String, if_index: u32, reason: String },
-    /// 用户在界面手动点击「立即测试认证」（无视冷却立即执行）
-    Manual,
+    /// 用户在界面手动点击「立即测试认证」（visible=true 时弹出可见窗口方便观察排查）
+    Manual { visible: bool },
     /// 切换离开校园网时取消/清理后台认证窗口
     Cancel,
 }
@@ -33,6 +35,8 @@ pub enum AuthReq {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct CapturePayload {
+    kind: Option<String>, // "capture" | "set_url" | "log"
+    log_msg: Option<String>,
     portal_url: Option<String>,
     username: Option<String>,
     password: Option<String>,
@@ -86,11 +90,10 @@ pub fn spawn(app: AppHandle, sh: Arc<Shared>) {
         let mut last_try_ms: i64 = -1_000_000;
         let mut retry_count: u32 = 0;
         while let Ok(req) = rx.recv() {
-            // 排空队列里积压的重复 Auto 请求
             let mut latest = req;
             while let Ok(next) = rx.try_recv() {
                 match next {
-                    AuthReq::Cancel | AuthReq::Manual => {
+                    AuthReq::Cancel | AuthReq::Manual { .. } => {
                         latest = next;
                         break;
                     }
@@ -120,16 +123,17 @@ pub fn spawn(app: AppHandle, sh: Arc<Shared>) {
                     }
                     last_try_ms = now;
                     retry_count = retry_count.saturating_add(1);
-                    let ok = run_auth(&app, &sh, &cfg, if_index, &reason, retry_count);
+                    let ok = run_auth(&app, &sh, &cfg, if_index, &reason, retry_count, false);
                     if ok {
                         retry_count = 0;
                     }
                 }
-                AuthReq::Manual => {
+                AuthReq::Manual { visible } => {
                     let cfg = sh.settings.lock().unwrap().campus_auth.clone();
                     let if_index = current_if_index(&sh).unwrap_or(0);
                     last_try_ms = now_ms();
-                    let ok = run_auth(&app, &sh, &cfg, if_index, "手动测试认证", 0);
+                    let reason = if visible { "可视化测试认证" } else { "手动测试认证" };
+                    let ok = run_auth(&app, &sh, &cfg, if_index, reason, 0, visible);
                     if ok {
                         retry_count = 0;
                     }
@@ -169,15 +173,16 @@ fn run_auth(
     if_index: u32,
     reason: &str,
     retry_count: u32,
+    visible: bool,
 ) -> bool {
     let manual = retry_count == 0;
-    if cfg.mode == "Http" && cfg.http_url.trim().is_empty() {
+    if cfg.mode == "Http" && !visible && cfg.http_url.trim().is_empty() {
         let msg = "HTTP 直连模式未填写认证接口 URL，请先配置或使用“内置登录并抓取凭证”".to_string();
         set_status(app, sh, "failed", msg.clone(), retry_count);
         push_log(app, sh, &format!("校园网认证：{}", msg));
         return false;
     }
-    if cfg.mode != "Http" && (cfg.username.is_empty() || cfg.password.is_empty()) {
+    if (cfg.mode != "Http" || visible) && (cfg.username.is_empty() || cfg.password.is_empty()) {
         let msg = "未填写校园网账号或密码".to_string();
         set_status(app, sh, "failed", msg.clone(), retry_count);
         push_log(app, sh, &format!("校园网认证：{}", msg));
@@ -186,7 +191,7 @@ fn run_auth(
 
     sh.campus_auth_busy.store(true, Ordering::Relaxed);
     let t0 = Instant::now();
-    let mode_label = if cfg.mode == "Http" { "HTTP 直连" } else { "自动填表" };
+    let mode_label = if cfg.mode == "Http" && !visible { "HTTP 直连" } else if visible { "可视化自动填表" } else { "自动填表" };
     let start_msg = if retry_count > 1 {
         format!("正在进行校园网认证（{}，第 {} 次重试）…", mode_label, retry_count)
     } else {
@@ -195,10 +200,10 @@ fn run_auth(
     set_status(app, sh, "authenticating", start_msg.clone(), retry_count);
     push_log(app, sh, &format!("校园网认证：{}", start_msg));
 
-    let res = if cfg.mode == "Http" {
+    let res = if cfg.mode == "Http" && !visible {
         run_http_auth(cfg, if_index)
     } else {
-        run_webview_auth(app, sh, cfg, if_index, manual)
+        run_webview_auth(app, sh, cfg, if_index, manual, visible)
     };
 
     sh.campus_auth_busy.store(false, Ordering::Relaxed);
@@ -224,8 +229,22 @@ fn run_auth(
     }
 }
 
+fn read_loopback_payload(listener: &TcpListener) -> Option<CapturePayload> {
+    let (mut stream, _) = listener.accept().ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = stream.read(&mut buf).ok()?;
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+    );
+    let pos = req.find("\r\n\r\n")?;
+    let body = req[pos + 4..].trim();
+    serde_json::from_str::<CapturePayload>(body).ok()
+}
+
 // ---------------------------------------------------------------------------
-// 模式 A：隐藏 WebView2 自动填表登录（完成后立即销毁窗口，平时 0 内存占用）
+// 模式 A：WebView2 自动填表登录（支持隐藏模式与可视化排查模式，实时回传诊断日志）
 // ---------------------------------------------------------------------------
 
 fn run_webview_auth(
@@ -234,6 +253,7 @@ fn run_webview_auth(
     cfg: &CampusAuthConfig,
     if_index: u32,
     manual: bool,
+    visible: bool,
 ) -> Result<String, String> {
     close_window(app, AUTH_WIN_LABEL);
 
@@ -243,40 +263,65 @@ fn run_webview_auth(
         normalize_url(&cfg.portal_url)
     };
     let parsed = Url::parse(&target).map_err(|e| format!("认证链接格式无效：{}", e))?;
-    let js = build_autofill_js(cfg);
+
+    // 本地回环接收自动填表脚本的诊断日志（以及可视化模式下地址栏的“设为认证链接”）
+    let listener = TcpListener::bind("127.0.0.1:0").ok();
+    let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
+    if let Some(ref l) = listener {
+        let _ = l.set_nonblocking(true);
+    }
+
+    let mut js = build_autofill_js(cfg, port);
+    if visible {
+        js.push('\n');
+        js.push_str(&build_toolbar_js(port, "自动填表测试模式"));
+    }
 
     let built = WebviewWindowBuilder::new(app, AUTH_WIN_LABEL, WebviewUrl::External(parsed))
-        .title("校园网自动认证")
-        .inner_size(900.0, 640.0)
-        .visible(false)
-        .skip_taskbar(true)
-        .focused(false)
+        .title(if visible { "校园网自动填表测试" } else { "校园网自动认证" })
+        .inner_size(960.0, 680.0)
+        .center()
+        .visible(visible)
+        .skip_taskbar(!visible)
+        .focused(visible)
         .additional_browser_args(crate::winmgr::WV_ARGS)
         .initialization_script(&js)
         .build();
 
     if let Err(e) = built {
-        return Err(format!("创建后台认证窗口失败：{}", e));
+        return Err(format!("创建认证窗口失败：{}", e));
     }
 
-    // 等待页面加载、自动填表提交，并轮询公网连通性（最长 10 秒）
-    let deadline = Instant::now() + Duration::from_secs(10);
-    std::thread::sleep(Duration::from_millis(1200));
+    // 轮询公网连通性 + 消费脚本诊断日志（最长 15 秒）
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut wan_ok = false;
+    let mut next_wan_check = Instant::now() + Duration::from_millis(1400);
     while Instant::now() < deadline {
+        if let Some(ref l) = listener {
+            while let Some(p) = read_loopback_payload(l) {
+                handle_aux_payload(app, sh, &p);
+            }
+        }
         if !still_on_campus(sh, cfg, manual) {
             close_window(app, AUTH_WIN_LABEL);
             return Err("已切换到其他网络，取消本次认证".into());
         }
-        if check_wan(if_index) {
-            wan_ok = true;
-            break;
+        if Instant::now() >= next_wan_check {
+            if check_wan(if_index) {
+                wan_ok = true;
+                break;
+            }
+            next_wan_check = Instant::now() + Duration::from_millis(900);
         }
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    if visible && !wan_ok {
+        // 可视化测试未通过时保留窗口，方便用户查看页面提示/验证码/地址栏
+        return Err("15 秒内公网未连通，已保留测试窗口供你查看原因".into());
     }
 
     close_window(app, AUTH_WIN_LABEL);
-    // 窗口销毁后顺手回收工作集
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(1000));
         crate::util::trim_memory();
@@ -285,7 +330,31 @@ fn run_webview_auth(
     if wan_ok {
         Ok("公网已连通".into())
     } else {
-        Err("已提交表单但公网仍未连通（可尝试“内置登录并抓取凭证”或检查账号密码）".into())
+        Err("已提交表单但公网仍未连通（请点“可视化测试认证”查看页面情况，或检查日志）".into())
+    }
+}
+
+fn handle_aux_payload(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) {
+    match p.kind.as_deref() {
+        Some("log") => {
+            if let Some(m) = p.log_msg.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+                push_log(app, sh, &format!("校园网认证[页面]：{}", m));
+            }
+        }
+        Some("set_url") => {
+            if let Some(u) = p.portal_url.as_deref().map(str::trim).filter(|x| x.starts_with("http")) {
+                let new_s = {
+                    let mut s = sh.settings.lock().unwrap();
+                    s.campus_auth.portal_url = u.to_string();
+                    s.campus_auth.sanitize();
+                    s.clone()
+                };
+                crate::util::save_settings(&new_s);
+                let _ = app.emit("settings", &new_s);
+                push_log(app, sh, &format!("校园网认证：已将认证链接设为 {}", u));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -334,8 +403,7 @@ fn run_http_auth(cfg: &CampusAuthConfig, if_index: u32) -> Result<String, String
         return Ok(format!("HTTP {}，匹配关键字“{}”", status, kw));
     }
 
-    // 复核公网连通性（最多等 3 秒，给网关放行留一点时间）
-    for _ in 0..3 {
+    for _ in 0..4 {
         if check_wan(if_index) {
             return Ok(format!("HTTP {}，公网已连通", status));
         }
@@ -350,10 +418,9 @@ fn run_http_auth(cfg: &CampusAuthConfig, if_index: u32) -> Result<String, String
 }
 
 // ---------------------------------------------------------------------------
-// 内置浏览器登录并自动抓取凭证（账号、密码、表单选择器、HTTP 登录请求）
+// 内置浏览器登录并自动抓取凭证（带顶部地址栏、前进/刷新/前往/设为认证链接）
 // ---------------------------------------------------------------------------
 
-/// 打开可见的内置登录窗口：用户填写账号密码登录时自动抓取凭证与请求模板，保存并通知前端。
 pub fn open_capture_window(app: AppHandle, sh: Arc<Shared>, url_override: Option<String>) -> Result<(), String> {
     close_window(&app, CAPTURE_WIN_LABEL);
 
@@ -366,14 +433,15 @@ pub fn open_capture_window(app: AppHandle, sh: Arc<Shared>, url_override: Option
     let target = normalize_url(&raw_url);
     let parsed = Url::parse(&target).map_err(|e| format!("认证链接格式无效：{}", e))?;
 
-    // 启动一次性本地回环接收端（127.0.0.1:随机端口），免受外部页面 Tauri IPC 权限与 CORS 限制
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("启动本地抓取服务失败：{}", e))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let _ = listener.set_nonblocking(true);
 
-    let js = build_capture_js(port, &cfg.username, &cfg.password);
+    let mut js = build_toolbar_js(port, "抓取模式：输入网址或直接登录，将自动保存凭证");
+    js.push('\n');
+    js.push_str(&build_capture_js(port, &cfg.username, &cfg.password));
 
-    set_status(&app, &sh, "capturing", "请在弹出的窗口中登录校园网，系统将自动抓取凭证…".into(), 0);
+    set_status(&app, &sh, "capturing", "请在弹出的窗口中输入认证链接并登录，系统将自动抓取凭证…".into(), 0);
     push_log(&app, &sh, &format!("校园网认证：已打开内置登录抓取窗口（{}）", target));
 
     let app_w = app.clone();
@@ -381,7 +449,7 @@ pub fn open_capture_window(app: AppHandle, sh: Arc<Shared>, url_override: Option
     std::thread::spawn(move || {
         let built = WebviewWindowBuilder::new(&app_w, CAPTURE_WIN_LABEL, WebviewUrl::External(parsed))
             .title("校园网登录 — 登录成功后自动抓取凭证")
-            .inner_size(980.0, 680.0)
+            .inner_size(1000.0, 720.0)
             .center()
             .visible(true)
             .additional_browser_args(crate::winmgr::WV_ARGS)
@@ -403,42 +471,26 @@ pub fn open_capture_window(app: AppHandle, sh: Arc<Shared>, url_override: Option
             }
         });
 
-        let deadline = Instant::now() + Duration::from_secs(300); // 最长等待 5 分钟
+        let deadline = Instant::now() + Duration::from_secs(600);
         let mut captured_any = false;
         while !closed.load(Ordering::Relaxed) && Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 64 * 1024];
-                    if let Ok(n) = stream.read(&mut buf) {
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                        );
-                        if let Some(pos) = req.find("\r\n\r\n") {
-                            let body = req[pos + 4..].trim();
-                            if let Ok(payload) = serde_json::from_str::<CapturePayload>(body) {
-                                if apply_captured(&app_w, &sh_w, &payload) {
-                                    captured_any = true;
-                                }
-                            }
-                        }
+            if let Some(payload) = read_loopback_payload(&listener) {
+                if matches!(payload.kind.as_deref(), Some("log") | Some("set_url")) {
+                    handle_aux_payload(&app_w, &sh_w, &payload);
+                } else if apply_captured(&app_w, &sh_w, &payload) {
+                    captured_any = true;
+                }
+            } else {
+                if captured_any {
+                    let if_idx = current_if_index(&sh_w).unwrap_or(0);
+                    if check_wan(if_idx) {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        close_window(&app_w, CAPTURE_WIN_LABEL);
+                        push_log(&app_w, &sh_w, "校园网认证：检测到已联网，自动关闭抓取窗口");
+                        break;
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // 抓取到凭证后，若公网已连通则自动关闭窗口
-                    if captured_any {
-                        let if_idx = current_if_index(&sh_w).unwrap_or(0);
-                        if check_wan(if_idx) {
-                            std::thread::sleep(Duration::from_millis(800));
-                            close_window(&app_w, CAPTURE_WIN_LABEL);
-                            push_log(&app_w, &sh_w, "校园网认证：检测到已联网，自动关闭抓取窗口");
-                            break;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(120));
-                }
-                Err(_) => break,
+                std::thread::sleep(Duration::from_millis(120));
             }
         }
     });
@@ -446,7 +498,7 @@ pub fn open_capture_window(app: AppHandle, sh: Arc<Shared>, url_override: Option
     Ok(())
 }
 
-/// 仅打开可见的认证页面（方便遇到验证码或手动查看状态）。
+/// 打开带地址栏的可见认证页面（方便手输网址、处理验证码或查看校园网状态）。
 pub fn open_portal_window(app: AppHandle, sh: Arc<Shared>) -> Result<(), String> {
     let cfg = sh.settings.lock().unwrap().campus_auth.clone();
     let raw = if cfg.portal_url.trim().is_empty() {
@@ -455,15 +507,44 @@ pub fn open_portal_window(app: AppHandle, sh: Arc<Shared>) -> Result<(), String>
         cfg.portal_url.clone()
     };
     let parsed = Url::parse(&normalize_url(&raw)).map_err(|e| format!("认证链接格式无效：{}", e))?;
-    close_window(&app, "campus-auth-view");
+    close_window(&app, PORTAL_WIN_LABEL);
+
+    let listener = TcpListener::bind("127.0.0.1:0").ok();
+    let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(0);
+    if let Some(ref l) = listener {
+        let _ = l.set_nonblocking(true);
+    }
+    let js = build_toolbar_js(port, "认证页面（可在顶部输入网址或点“设为认证链接”）");
+
+    let app_w = app.clone();
+    let sh_w = sh.clone();
     std::thread::spawn(move || {
-        let _ = WebviewWindowBuilder::new(&app, "campus-auth-view", WebviewUrl::External(parsed))
+        let built = WebviewWindowBuilder::new(&app_w, PORTAL_WIN_LABEL, WebviewUrl::External(parsed))
             .title("校园网认证页面")
-            .inner_size(980.0, 680.0)
+            .inner_size(1000.0, 720.0)
             .center()
             .visible(true)
             .additional_browser_args(crate::winmgr::WV_ARGS)
+            .initialization_script(&js)
             .build();
+        let Ok(w) = built else { return; };
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_ev = closed.clone();
+        w.on_window_event(move |ev| {
+            if let WindowEvent::Destroyed = ev {
+                closed_ev.store(true, Ordering::Relaxed);
+            }
+        });
+        if let Some(l) = listener {
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while !closed.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if let Some(p) = read_loopback_payload(&l) {
+                    handle_aux_payload(&app_w, &sh_w, &p);
+                } else {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
     });
     Ok(())
 }
@@ -490,6 +571,11 @@ fn parameterize(raw: &str, user: &str, pass: &str, ip: &str) -> String {
     s
 }
 
+fn is_probe_url(u: &str) -> bool {
+    let low = u.to_ascii_lowercase();
+    low.contains("msftconnecttest.com") || low.contains("msftncsi.com") || low.contains("generate_204")
+}
+
 fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool {
     let (ip, _) = current_if_index(sh)
         .map(link::iface_ipv4_mac)
@@ -501,8 +587,8 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
         let mut s = sh.settings.lock().unwrap();
         let c = &mut s.campus_auth;
 
-        if let Some(u) = p.portal_url.as_deref().map(str::trim).filter(|x| x.starts_with("http")) {
-            if c.portal_url.is_empty() {
+        if let Some(u) = p.portal_url.as_deref().map(str::trim).filter(|x| x.starts_with("http") && !is_probe_url(x)) {
+            if c.portal_url != u {
                 c.portal_url = u.to_string();
                 updated = true;
             }
@@ -539,8 +625,8 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
             if let Some(ct) = p.http_content_type.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
                 c.http_content_type = ct.to_string();
             }
-            if let Some(hd) = p.http_headers.as_deref() {
-                c.http_headers = hd.trim().to_string();
+            if let Some(hd) = p.http_headers.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+                c.http_headers = hd.to_string();
             }
             if let Some(bd) = p.http_body.as_deref() {
                 c.http_body = parameterize(bd, &user, &pass, &ip);
@@ -548,7 +634,6 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
             summary_parts.push(format!("请求模板 {} {}", c.http_method, c.http_url));
             updated = true;
         }
-        // 如果尚未指定校园网 SSID 且当前正连着某个 WiFi，自动帮用户填入当前 SSID
         if c.ssid.is_empty() {
             if let Some(cur) = sh.cur_link.lock().ok().and_then(|g| g.clone()) {
                 c.ssid = cur.ssid;
@@ -562,7 +647,7 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
         crate::util::save_settings(&new_settings);
         let _ = app.emit("settings", &new_settings);
         let desc = if summary_parts.is_empty() {
-            "已更新页面表单信息".to_string()
+            "已更新认证页地址与表单信息".to_string()
         } else {
             summary_parts.join("，")
         };
@@ -574,18 +659,109 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
 }
 
 // ---------------------------------------------------------------------------
-// 注入脚本：自动填表 + 凭证抓取
+// 注入脚本：顶部地址栏（Shadow DOM）+ 增强版自动填表 + 凭证抓取
 // ---------------------------------------------------------------------------
 
 fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
+fn build_toolbar_js(port: u16, hint: &str) -> String {
+    format!(
+        r#"(function() {{
+  if (window.top !== window.self) return;
+  if (window.__wpToolbarInit) return;
+  window.__wpToolbarInit = true;
+  const PORT = {port};
+  const HINT = {hint};
+
+  function postAux(obj) {{
+    if (!PORT) return;
+    try {{
+      const b = JSON.stringify(obj);
+      if (navigator.sendBeacon) navigator.sendBeacon('http://127.0.0.1:' + PORT + '/capture', b);
+      else fetch('http://127.0.0.1:' + PORT + '/capture', {{ method: 'POST', mode: 'no-cors', body: b }}).catch(() => {{}});
+    }} catch (e) {{}}
+  }}
+
+  function mount() {{
+    if (document.getElementById('__wp_nav_host')) return;
+    const host = document.createElement('div');
+    host.id = '__wp_nav_host';
+    host.style.cssText = 'position:fixed;top:0;left:0;right:0;height:44px;z-index:2147483647;margin:0;padding:0;';
+    const shadow = host.attachShadow({{ mode: 'open' }});
+    shadow.innerHTML = `
+      <style>
+        .bar {{ display:flex; align-items:center; gap:6px; height:44px; padding:0 10px; box-sizing:border-box;
+          background:#1e232e; color:#e6e9f0; border-bottom:1px solid rgba(255,255,255,0.14);
+          font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; font-size:13px; }}
+        button {{ background:#2d3444; color:#e6e9f0; border:1px solid rgba(255,255,255,0.15); border-radius:6px;
+          padding:4px 10px; cursor:pointer; font:inherit; white-space:nowrap; }}
+        button:hover {{ background:#3a4358; }}
+        button.acc {{ background:#0a6cff; border-color:transparent; color:#fff; font-weight:600; }}
+        input {{ flex:1; min-width:120px; background:#12161f; color:#fff; border:1px solid rgba(255,255,255,0.18);
+          border-radius:6px; padding:5px 10px; font:inherit; outline:none; }}
+        input:focus {{ border-color:#4cc2ff; }}
+        .tip {{ font-size:12px; color:#9aa5b8; white-space:nowrap; max-width:220px; overflow:hidden; text-overflow:ellipsis; }}
+      </style>
+      <div class="bar">
+        <button id="b-back" title="后退">←</button>
+        <button id="b-fwd" title="前进">→</button>
+        <button id="b-rel" title="刷新">↻</button>
+        <input id="u-in" type="text" spellcheck="false" placeholder="输入校园网认证链接，按回车跳转" />
+        <button id="b-go" class="acc">前往</button>
+        <button id="b-save" title="将当前网址保存为固定认证链接">设为认证链接</button>
+        <span id="tip" class="tip"></span>
+      </div>`;
+    const uIn = shadow.getElementById('u-in');
+    const tip = shadow.getElementById('tip');
+    uIn.value = location.href;
+    tip.textContent = HINT;
+
+    function go() {{
+      let v = (uIn.value || '').trim();
+      if (!v) return;
+      if (!/^https?:\/\//i.test(v)) v = 'http://' + v;
+      location.href = v;
+    }}
+    shadow.getElementById('b-back').onclick = () => history.back();
+    shadow.getElementById('b-fwd').onclick = () => history.forward();
+    shadow.getElementById('b-rel').onclick = () => location.reload();
+    shadow.getElementById('b-go').onclick = go;
+    uIn.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') go(); }});
+    shadow.getElementById('b-save').onclick = () => {{
+      const u = location.href;
+      postAux({{ kind: 'set_url', portalUrl: u }});
+      tip.textContent = '已保存为认证链接';
+      tip.style.color = '#3ddc97';
+    }};
+
+    window.__wpSetTip = (text, ok) => {{
+      tip.textContent = text;
+      tip.style.color = ok ? '#3ddc97' : '#ffc857';
+    }};
+
+    (document.documentElement || document.body).appendChild(host);
+    if (document.body) document.body.style.paddingTop = '46px';
+    setInterval(() => {{
+      if (shadow.activeElement !== uIn && uIn.value !== location.href) uIn.value = location.href;
+    }}, 800);
+  }}
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+  else mount();
+}})();"#,
+        port = port,
+        hint = js_str(hint),
+    )
+}
+
+fn build_autofill_js(cfg: &CampusAuthConfig, port: u16) -> String {
     format!(
         r#"(function() {{
   if (window.__wpAutofillInit) return;
   window.__wpAutofillInit = true;
+  const PORT = {port};
   const CFG = {{
     user: {user},
     pass: {pass},
@@ -595,16 +771,32 @@ fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
     sSel: {s_sel}
   }};
 
-  function isVisible(el) {{
+  function logPage(msg) {{
+    if (!PORT) return;
+    try {{
+      const b = JSON.stringify({{ kind: 'log', logMsg: msg }});
+      if (navigator.sendBeacon) navigator.sendBeacon('http://127.0.0.1:' + PORT + '/capture', b);
+      else fetch('http://127.0.0.1:' + PORT + '/capture', {{ method: 'POST', mode: 'no-cors', body: b }}).catch(() => {{}});
+    }} catch (e) {{}}
+  }}
+
+  function isNotHidden(el) {{
     if (!el) return false;
+    if ((el.type || '').toLowerCase() === 'hidden') return false;
+    if (el.disabled) return false;
     const s = window.getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  }}
+
+  function isVisuallyShown(el) {{
+    if (!isNotHidden(el)) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }}
 
   function setVal(el, val) {{
     if (!el) return;
+    try {{ el.focus(); }} catch (e) {{}}
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && desc.set) desc.set.call(el, val);
@@ -614,13 +806,22 @@ fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
     el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
   }}
 
+  function clickEl(el) {{
+    if (!el) return;
+    try {{ el.focus(); }} catch (e) {{}}
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach((ev) => {{
+      try {{ el.dispatchEvent(new MouseEvent(ev, {{ bubbles: true, cancelable: true, view: window }})); }} catch (e) {{}}
+    }});
+    try {{ if (typeof el.click === 'function') el.click(); }} catch (e) {{}}
+  }}
+
   function findPass() {{
     if (CFG.pSel) {{
       const el = document.querySelector(CFG.pSel);
       if (el) return el;
     }}
     const all = Array.from(document.querySelectorAll('input[type="password"]'));
-    return all.find(isVisible) || all[0] || null;
+    return all.find(isVisuallyShown) || all.find(isNotHidden) || all[0] || null;
   }}
 
   function findUser(passEl) {{
@@ -630,20 +831,22 @@ fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
     }}
     const all = Array.from(document.querySelectorAll('input')).filter(i => {{
       const t = (i.type || 'text').toLowerCase();
-      return (t === 'text' || t === 'tel' || t === 'email' || t === '') && !i.disabled && !i.readOnly && isVisible(i);
+      return (t === 'text' || t === 'tel' || t === 'email' || t === '') && !i.readOnly && isNotHidden(i);
     }});
+    const vis = all.filter(isVisuallyShown);
+    const pool = vis.length > 0 ? vis : all;
     const kw = /user|account|login|ddddd|uid|name|学号|账号|用户|手机/i;
-    const hit = all.find(i => kw.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')));
+    const hit = pool.find(i => kw.test((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')));
     if (hit) return hit;
     if (passEl) {{
-      const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+      const inputs = Array.from(document.querySelectorAll('input')).filter(isNotHidden);
       const idx = inputs.indexOf(passEl);
       for (let i = idx - 1; i >= 0; i--) {{
         const t = (inputs[i].type || 'text').toLowerCase();
         if (t === 'text' || t === 'tel' || t === 'email' || t === '') return inputs[i];
       }}
     }}
-    return all[0] || null;
+    return pool[0] || null;
   }}
 
   function selectIsp() {{
@@ -658,14 +861,21 @@ fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
         }}
       }}
     }}
-    const els = Array.from(document.querySelectorAll('label, input[type="radio"], button, span, a, div'));
-    for (const el of els) {{
-      if (el.children.length > 2 || !isVisible(el)) continue;
+    for (const el of Array.from(document.querySelectorAll('label, input[type="radio"], button, span, a, div'))) {{
+      if (el.children.length > 2 || !isNotHidden(el)) continue;
       const txt = (el.textContent || el.value || '').trim().toLowerCase();
       if (txt && txt.length <= 20 && txt.includes(kw)) {{
-        el.click();
+        clickEl(el);
         return;
       }}
+    }}
+  }}
+
+  function checkAgreement() {{
+    for (const cb of Array.from(document.querySelectorAll('input[type="checkbox"]'))) {{
+      if (cb.checked || !isNotHidden(cb)) continue;
+      const label = (cb.parentElement && cb.parentElement.textContent) || '';
+      if (/同意|协议|条款|agree|terms/i.test(label)) clickEl(cb);
     }}
   }}
 
@@ -675,39 +885,59 @@ fn build_autofill_js(cfg: &CampusAuthConfig) -> String {
       if (el) return el;
     }}
     const kw = /登录|登陆|认证|连接|上网|login|sign\s*in|connect|submit/i;
-    const cands = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], a')).filter(isVisible);
-    const hit = cands.find(el => kw.test((el.textContent || el.value || el.id || el.name || '').trim()));
+    const cands = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], a, div[onclick], span[onclick], [role="button"]')).filter(isNotHidden);
+    const vis = cands.filter(isVisuallyShown);
+    const pool = vis.length > 0 ? vis : cands;
+    const hit = pool.find(el => {{
+      const txt = (el.textContent || el.value || el.id || el.name || el.className || '').trim();
+      return txt.length <= 40 && kw.test(txt);
+    }});
     if (hit) return hit;
-    const sub = cands.find(el => el.type === 'submit');
+    const sub = pool.find(el => el.type === 'submit');
     if (sub) return sub;
-    if (passEl && passEl.form) return passEl.form.querySelector('button, input[type="submit"]');
+    if (passEl && passEl.form) return passEl.form.querySelector('button, input[type="submit"], input[type="button"]');
     return null;
   }}
 
   let tries = 0;
+  let submits = 0;
   function attempt() {{
-    if (window.__wpSubmitted) return;
     tries++;
     const pEl = findPass();
     const uEl = findUser(pEl);
     if (uEl && pEl) {{
+      submits++;
       setVal(uEl, CFG.user);
       setVal(pEl, CFG.pass);
       selectIsp();
+      checkAgreement();
       const btn = findSubmit(pEl);
-      window.__wpSubmitted = true;
+      logPage('已定位表单（' + location.hostname + '），账号框=' + (uEl.id || uEl.name || uEl.tagName) + '，按钮=' + (btn ? (btn.id || btn.name || (btn.textContent || btn.value || '').trim().slice(0, 12)) : '回车/表单提交') + '（第 ' + submits + ' 次提交）');
       setTimeout(() => {{
-        if (btn) btn.click();
-        else if (pEl.form) pEl.form.submit();
+        if (btn) {{
+          clickEl(btn);
+        }} else {{
+          pEl.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }}));
+          if (pEl.form) {{
+            try {{ if (pEl.form.requestSubmit) pEl.form.requestSubmit(); else pEl.form.submit(); }} catch (e) {{}}
+          }}
+        }}
       }}, 350);
+      // 若页面未跳转，3 秒后再兜底补点一次（部分校园网首次点击只初始化校验脚本）
+      if (submits < 2) setTimeout(attempt, 3200);
       return;
     }}
-    if (tries < 14) setTimeout(attempt, 500);
+    if (tries === 6) {{
+      const cnt = document.querySelectorAll('input').length;
+      logPage('页面 ' + location.href + ' 暂未找到账号/密码框（当前共 ' + cnt + ' 个 input）');
+    }}
+    if (tries < 18) setTimeout(attempt, 500);
   }}
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(attempt, 400));
   else setTimeout(attempt, 400);
 }})();"#,
+        port = port,
         user = js_str(&cfg.username),
         pass = js_str(&cfg.password),
         isp = js_str(&cfg.isp),
@@ -727,6 +957,7 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
   const PRE_PASS = {pre_pass};
 
   const state = {{
+    kind: 'capture',
     portalUrl: location.href,
     username: PRE_USER || '',
     password: PRE_PASS || '',
@@ -760,12 +991,16 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
     return parts.join(' > ');
   }}
 
-  function report() {{
+  function report(tip) {{
     state.portalUrl = location.href;
+    if (!state.httpHeaders && location.href.startsWith('http')) {{
+      state.httpHeaders = 'Referer: ' + location.href;
+    }}
     const body = JSON.stringify(state);
     try {{
       if (navigator.sendBeacon) navigator.sendBeacon(ENDPOINT, body);
       else fetch(ENDPOINT, {{ method: 'POST', mode: 'no-cors', body }}).catch(() => {{}});
+      if (tip && window.__wpSetTip) window.__wpSetTip(tip, true);
     }} catch (e) {{}}
   }}
 
@@ -800,13 +1035,13 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
   }}, true);
 
   document.addEventListener('click', (e) => {{
-    const el = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a') : null;
+    const el = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a, div[onclick], span[onclick], [role="button"]') : null;
     if (!el) return;
     const txt = (el.textContent || el.value || '').trim();
     if (/登录|登陆|认证|连接|上网|login|sign|connect|submit/i.test(txt) || el.type === 'submit') {{
       state.submitSelector = cssPath(el);
       scanInputs();
-      if (state.username || state.password) report();
+      if (state.username || state.password) report('已抓取账号与表单选择器');
     }}
   }}, true);
 
@@ -821,7 +1056,6 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
     return /login|auth|portal|drcom|eportal|webauth|do_login|srun|chkstatus|connect/i.test(s);
   }}
 
-  // 1) Hook fetch
   const origFetch = window.fetch;
   if (origFetch) {{
     window.fetch = function(input, init) {{
@@ -843,14 +1077,13 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
             if (typeof h.get === 'function' && h.get('content-type')) state.httpContentType = h.get('content-type');
             else if (h['Content-Type'] || h['content-type']) state.httpContentType = h['Content-Type'] || h['content-type'];
           }}
-          report();
+          report('已抓取登录请求（fetch）');
         }}
       }} catch (e) {{}}
       return origFetch.apply(this, arguments);
     }};
   }}
 
-  // 2) Hook XMLHttpRequest
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
   const origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
@@ -873,13 +1106,12 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
         state.httpMethod = this.__wpM || 'POST';
         state.httpBody = bStr;
         if (this.__wpCt) state.httpContentType = this.__wpCt;
-        report();
+        report('已抓取登录请求（XHR）');
       }}
     }} catch (e) {{}}
     return origSend.apply(this, arguments);
   }};
 
-  // 3) Hook HTML form submit
   function captureForm(form) {{
     try {{
       scanInputs();
@@ -890,7 +1122,7 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
       state.httpMethod = (form.method || 'POST').toUpperCase();
       state.httpContentType = 'application/x-www-form-urlencoded';
       state.httpBody = params.toString();
-      report();
+      report('已抓取表单登录请求');
     }} catch (e) {{}}
   }}
   document.addEventListener('submit', (e) => {{ if (e.target instanceof HTMLFormElement) captureForm(e.target); }}, true);
@@ -900,7 +1132,6 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
     return origFormSubmit.apply(this, arguments);
   }};
 
-  // 4) Hook JSONP <script src="...">（Dr.COM / 深澜等常见）
   const origAppend = Node.prototype.appendChild;
   Node.prototype.appendChild = function(node) {{
     try {{
@@ -909,13 +1140,12 @@ fn build_capture_js(port: u16, prefill_user: &str, prefill_pass: &str) -> String
         state.httpUrl = toAbs(node.src);
         state.httpMethod = 'GET';
         state.httpBody = '';
-        report();
+        report('已抓取登录请求（JSONP）');
       }}
     }} catch (e) {{}}
     return origAppend.apply(this, arguments);
   }};
 
-  // 如果用户在软件里已经填过账号密码，预填进页面方便直接点登录
   function prefill() {{
     if (!PRE_USER && !PRE_PASS) return;
     const p = document.querySelector('input[type="password"]');
@@ -1064,7 +1294,6 @@ fn winhttp_request(
 
     unsafe {
         let agent = to_wide("WifiPriority/1.3");
-        // WINHTTP_ACCESS_TYPE_NO_PROXY = 1（直连校园网网关，避免被系统代理拦截）
         let h_sess = WinHttpOpen(agent.as_ptr(), 1, std::ptr::null(), std::ptr::null(), 0);
         if h_sess.is_null() {
             return Err("WinHttpOpen 失败".into());
@@ -1080,7 +1309,6 @@ fn winhttp_request(
 
         let w_verb = to_wide(method);
         let w_path = to_wide(&path);
-        // WINHTTP_FLAG_SECURE = 0x00800000
         let flags = if is_https { 0x0080_0000 } else { 0 };
         let h_req = WinHttpOpenRequest(
             h_conn,
@@ -1098,9 +1326,7 @@ fn winhttp_request(
         }
 
         if is_https {
-            // 忽略校园网内网自签名证书告警
             let sec_flags: u32 = 0x0100 | 0x0200 | 0x1000 | 0x2000;
-            // WINHTTP_OPTION_SECURITY_FLAGS = 31
             WinHttpSetOption(h_req, 31, &sec_flags as *const u32 as *const std::ffi::c_void, 4);
         }
 
@@ -1122,7 +1348,6 @@ fn winhttp_request(
             return Err("发送认证请求失败或超时".into());
         }
 
-        // WINHTTP_QUERY_STATUS_CODE (19) | WINHTTP_QUERY_FLAG_NUMBER (0x20000000)
         let mut status: u32 = 0;
         let mut slen: u32 = 4;
         WinHttpQueryHeaders(

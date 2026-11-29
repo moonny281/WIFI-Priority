@@ -705,7 +705,13 @@ namespace WifiPriority
         void CampusTest_Click(object sender, RoutedEventArgs e)
         {
             SaveCampusFromUi();
-            App.Engine?.CampusAuth.TriggerManual();
+            App.Engine?.CampusAuth.TriggerManual(visible: false);
+        }
+
+        void CampusTestVisible_Click(object sender, RoutedEventArgs e)
+        {
+            SaveCampusFromUi();
+            App.Engine?.CampusAuth.TriggerManual(visible: true);
         }
 
         void CampusPortal_Click(object sender, RoutedEventArgs e)

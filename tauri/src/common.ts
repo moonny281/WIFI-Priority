@@ -159,7 +159,7 @@ export const api = {
   updateSettings: (patch: Partial<Settings> | { CampusAuth: Partial<CampusAuthConfig> }) =>
     invoke<Settings>('update_settings', { patch }),
   getCampusAuthStatus: () => invoke<CampusAuthStatus>('get_campus_auth_status'),
-  campusAuthTest: () => invoke<void>('campus_auth_test'),
+  campusAuthTest: (visible = false) => invoke<void>('campus_auth_test', { visible }),
   campusAuthCapture: (url?: string) => invoke<void>('campus_auth_capture', { url: url ?? null }),
   campusAuthOpenPortal: () => invoke<void>('campus_auth_open_portal'),
   getStatus: () => invoke<Status | null>('get_status'),

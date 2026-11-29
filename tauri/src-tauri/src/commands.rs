@@ -67,8 +67,8 @@ pub fn get_campus_auth_status(sh: State<'_, Arc<Shared>>) -> CampusAuthStatus {
 }
 
 #[tauri::command]
-pub fn campus_auth_test(sh: State<'_, Arc<Shared>>) {
-    sh.send_campus_auth(AuthReq::Manual);
+pub fn campus_auth_test(sh: State<'_, Arc<Shared>>, visible: Option<bool>) {
+    sh.send_campus_auth(AuthReq::Manual { visible: visible.unwrap_or(false) });
 }
 
 #[tauri::command]
