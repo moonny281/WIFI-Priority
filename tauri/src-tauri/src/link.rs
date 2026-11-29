@@ -131,7 +131,8 @@ pub fn iface_ipv4_mac(if_index: u32) -> (String, String) {
                     u = (*u).Next;
                 }
                 let mlen = ((*p).PhysicalAddressLength as usize).min(8);
-                let mac = (*p).PhysicalAddress[..mlen]
+                let addr = std::ptr::addr_of!((*p).PhysicalAddress).read_unaligned();
+                let mac = addr[..mlen]
                     .iter()
                     .map(|b| format!("{:02x}", b))
                     .collect::<Vec<_>>()
