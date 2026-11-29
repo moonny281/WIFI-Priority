@@ -193,3 +193,19 @@ input[type='range']::-webkit-slider-thumb {
 .tbl tr + tr td { border-top: 1px solid rgba(128, 128, 128, .18); }
 .tbl .num { text-align: right; }
 .tbl .cur td:first-child { font-weight: 600; }
+
+/* 校园网认证页附加样式 */
+textarea, select {
+  font: inherit; color: var(--text); background: var(--ctl); border: 1px solid var(--ctl-border);
+  border-radius: 6px; padding: 7px 10px; width: 100%; outline: none; user-select: text;
+}
+textarea { resize: vertical; min-height: 62px; font-family: Consolas, 'Microsoft YaHei UI', monospace; font-size: 12px; }
+textarea:focus, select:focus { border-color: var(--accent); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ssid-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
+details.fold summary { cursor: pointer; font-weight: 600; font-size: 14px; outline: none; }
+details.fold[open] summary { margin-bottom: 10px; }
+.pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--ctl); color: var(--text2); margin-right: 8px; }
+.pill.ok { background: rgba(18, 183, 106, 0.16); color: var(--good); }
+.pill.bad { background: rgba(240, 68, 56, 0.16); color: var(--bad); }
+.pill.run { background: rgba(10, 108, 255, 0.16); color: var(--accent); }

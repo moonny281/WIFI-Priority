@@ -1,11 +1,12 @@
 //! 前端通过 invoke 调用的命令。
 
+use crate::campus_auth::{self, AuthReq};
 use crate::model::*;
 use crate::state::Shared;
 use crate::{autostart, netsh, ops, overlay, util};
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +41,14 @@ pub fn update_settings(app: AppHandle, sh: State<'_, Arc<Shared>>, patch: serde_
         let mut v = serde_json::to_value(&*cur).map_err(|e| e.to_string())?;
         if let (Some(o), Some(p)) = (v.as_object_mut(), patch.as_object()) {
             for (k, val) in p {
+                if k == "CampusAuth" {
+                    if let (Some(co), Some(cp)) = (o.get_mut("CampusAuth").and_then(|x| x.as_object_mut()), val.as_object()) {
+                        for (ck, cval) in cp {
+                            co.insert(ck.clone(), cval.clone());
+                        }
+                        continue;
+                    }
+                }
                 o.insert(k.clone(), val.clone());
             }
         }
@@ -50,6 +59,26 @@ pub fn update_settings(app: AppHandle, sh: State<'_, Arc<Shared>>, patch: serde_
     util::save_settings(&merged);
     ops::settings_changed(&app, &sh);
     Ok(merged)
+}
+
+#[tauri::command]
+pub fn get_campus_auth_status(sh: State<'_, Arc<Shared>>) -> CampusAuthStatus {
+    sh.campus_auth_status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn campus_auth_test(sh: State<'_, Arc<Shared>>) {
+    sh.send_campus_auth(AuthReq::Manual);
+}
+
+#[tauri::command]
+pub fn campus_auth_capture(app: AppHandle, sh: State<'_, Arc<Shared>>, url: Option<String>) -> Result<(), String> {
+    campus_auth::open_capture_window(app, sh.inner().clone(), url)
+}
+
+#[tauri::command]
+pub fn campus_auth_open_portal(app: AppHandle, sh: State<'_, Arc<Shared>>) -> Result<(), String> {
+    campus_auth::open_portal_window(app, sh.inner().clone())
 }
 
 /// 当前连接的实时流量快照（悬浮框 / 主窗口启动时取一次，之后靠 "traffic" 事件更新）。

@@ -61,6 +61,12 @@ namespace WifiPriority
             foreach (var l in App.GetLogHistory()) _logs.Add(l);
             App.LogAdded += l => Dispatcher.BeginInvoke(new Action(() => AddLog(l)));
             App.StatusChanged += OnStatus;
+            if (App.Engine != null)
+            {
+                App.Engine.CampusAuth.StatusChanged += st => Dispatcher.BeginInvoke(new Action(() => UpdateCampusStatusUi(st)));
+                App.Engine.CampusAuth.SettingsCaptured += () => Dispatcher.BeginInvoke(new Action(LoadSettingsToUi));
+                UpdateCampusStatusUi(App.Engine.CampusAuth.Status);
+            }
 
             LoadSettingsToUi();
 
@@ -93,6 +99,7 @@ namespace WifiPriority
             PageSettings.Visibility = tag == "Settings" ? Visibility.Visible : Visibility.Collapsed;
             PageLog.Visibility = tag == "Log" ? Visibility.Visible : Visibility.Collapsed;
             PageTraffic.Visibility = tag == "Traffic" ? Visibility.Visible : Visibility.Collapsed;
+            PageCampus.Visibility = tag == "Campus" ? Visibility.Visible : Visibility.Collapsed;
             if (tag == "Traffic") RefreshTrafficPage();
         }
 
@@ -205,6 +212,7 @@ namespace WifiPriority
             for (int i = _near.Count - 1; i >= 0; i--)
                 if (!seen.Contains(_near[i].Ssid)) _near.RemoveAt(i);
             NearbyCount.Text = $"共发现 {_near.Count} 个网络（实时刷新）";
+            RefreshCampusSsidPicker(st);
         }
 
         void RefreshPauseUi()
@@ -483,6 +491,28 @@ namespace WifiPriority
             Prefer5.IsChecked = S.PreferBand != "2.4G";
             UpdateBandHint();
 
+            var ca = S.CampusAuth ?? (S.CampusAuth = new CampusAuthConfig());
+            SwCaEnabled.IsChecked = ca.Enabled;
+            TbCaSsid.Text = ca.Ssid ?? "";
+            TbCaPortalUrl.Text = ca.PortalUrl ?? "";
+            TbCaUser.Text = ca.Username ?? "";
+            if (PbCaPass.Password != (ca.Password ?? "")) PbCaPass.Password = ca.Password ?? "";
+            TbCaIsp.Text = ca.Isp ?? "";
+            TbCaRetry.Text = ca.RetryIntervalSec.ToString();
+            RbCaHttp.IsChecked = ca.Mode == "Http";
+            RbCaWebView.IsChecked = ca.Mode != "Http";
+            TbCaUserSel.Text = ca.UserSelector ?? "";
+            TbCaPassSel.Text = ca.PassSelector ?? "";
+            TbCaSubmitSel.Text = ca.SubmitSelector ?? "";
+            RbCaGet.IsChecked = string.Equals(ca.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+            RbCaPost.IsChecked = !string.Equals(ca.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+            TbCaContentType.Text = ca.HttpContentType ?? "application/x-www-form-urlencoded";
+            TbCaHttpUrl.Text = ca.HttpUrl ?? "";
+            TbCaHttpBody.Text = ca.HttpBody ?? "";
+            TbCaHttpHeaders.Text = ca.HttpHeaders ?? "";
+            TbCaSuccessKw.Text = ca.HttpSuccessKeyword ?? "";
+            UpdateCampusModeHint();
+
             _loading = old;
         }
 
@@ -567,6 +597,121 @@ namespace WifiPriority
             if (ok) AutoStartHint.Text = want ? "已创建开机自启任务：登录后自动以最高权限在后台运行。" : "已移除开机自启任务。";
             else AutoStartHint.Text = "操作未完成（可能取消了管理员授权）。";
             App.Log(AutoStartHint.Text);
+        }
+
+        // ================= 校园网认证 =================
+        void UpdateCampusStatusUi(CampusAuthStatus st)
+        {
+            if (st == null) return;
+            string tag = st.State == "authenticating" ? "认证中"
+                : st.State == "capturing" ? "抓取中"
+                : st.State == "ok" ? "已就绪"
+                : st.State == "failed" ? "重试中" : "待机";
+            string ts = st.LastAt > 0 ? $"（{FmtTime(st.LastAt)}）" : "";
+            CaStatusText.Text = $"[{tag}] {st.Message}{ts}";
+        }
+
+        void UpdateCampusModeHint()
+        {
+            var ca = S.CampusAuth ?? new CampusAuthConfig();
+            CaModeHint.Text = ca.Mode == "Http"
+                ? "HTTP 直连：直接向抓到的认证接口发包，毫秒级完成、零 WebView 占用；请先点击上方“内置登录并抓取凭证”或在下方填写接口参数。"
+                : "自动填表（推荐）：后台拉起隐藏 WebView2 自动输入账号密码并提交，兼容前端 JS 加密和动态参数，完成后立刻销毁释放内存。";
+            if (ca.Mode == "Http" && string.IsNullOrWhiteSpace(ca.HttpUrl)) ExpCaAdv.IsExpanded = true;
+        }
+
+        void RefreshCampusSsidPicker(EngineStatus st)
+        {
+            var names = new System.Collections.Generic.List<string>();
+            if (st != null && st.Connected && !string.IsNullOrEmpty(st.Ssid)) names.Add(st.Ssid);
+            foreach (var p in S.Priorities) if (!names.Contains(p)) names.Add(p);
+            if (st != null) foreach (var n in st.Nearby) if (!names.Contains(n.Ssid)) names.Add(n.Ssid);
+            var existing = CbCaSsidPick.Items.Cast<string>().Skip(1).ToList();
+            if (existing.SequenceEqual(names)) return;
+            bool old = _loading;
+            _loading = true;
+            CbCaSsidPick.Items.Clear();
+            CbCaSsidPick.Items.Add("从已知网络选择…");
+            foreach (var nm in names) CbCaSsidPick.Items.Add(nm);
+            CbCaSsidPick.SelectedIndex = 0;
+            _loading = old;
+        }
+
+        void SaveCampusFromUi()
+        {
+            var ca = S.CampusAuth ?? (S.CampusAuth = new CampusAuthConfig());
+            ca.Enabled = SwCaEnabled.IsChecked == true;
+            ca.Ssid = TbCaSsid.Text.Trim();
+            ca.PortalUrl = TbCaPortalUrl.Text.Trim();
+            ca.Username = TbCaUser.Text.Trim();
+            ca.Password = PbCaPass.Password;
+            ca.Isp = TbCaIsp.Text.Trim();
+            ca.RetryIntervalSec = ParseInt(TbCaRetry, ca.RetryIntervalSec, 5, 300);
+            ca.UserSelector = TbCaUserSel.Text.Trim();
+            ca.PassSelector = TbCaPassSel.Text.Trim();
+            ca.SubmitSelector = TbCaSubmitSel.Text.Trim();
+            ca.HttpContentType = TbCaContentType.Text.Trim();
+            ca.HttpUrl = TbCaHttpUrl.Text.Trim();
+            ca.HttpBody = TbCaHttpBody.Text;
+            ca.HttpHeaders = TbCaHttpHeaders.Text;
+            ca.HttpSuccessKeyword = TbCaSuccessKw.Text.Trim();
+            ca.Sanitize();
+            App.SaveSettings();
+        }
+
+        void Campus_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_ready || _loading) return;
+            SaveCampusFromUi();
+        }
+
+        void CampusMode_Checked(object sender, RoutedEventArgs e)
+        {
+            if (!_ready || _loading) return;
+            var ca = S.CampusAuth ?? (S.CampusAuth = new CampusAuthConfig());
+            ca.Mode = (string)((RadioButton)sender).Tag == "Http" ? "Http" : "WebView";
+            App.SaveSettings();
+            UpdateCampusModeHint();
+        }
+
+        void CampusMethod_Checked(object sender, RoutedEventArgs e)
+        {
+            if (!_ready || _loading) return;
+            var ca = S.CampusAuth ?? (S.CampusAuth = new CampusAuthConfig());
+            ca.HttpMethod = (string)((RadioButton)sender).Tag == "GET" ? "GET" : "POST";
+            App.SaveSettings();
+        }
+
+        void CampusSsidPick_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_ready || _loading) return;
+            if (CbCaSsidPick.SelectedIndex > 0 && CbCaSsidPick.SelectedItem is string ssid)
+            {
+                TbCaSsid.Text = ssid;
+                SaveCampusFromUi();
+                bool old = _loading;
+                _loading = true;
+                CbCaSsidPick.SelectedIndex = 0;
+                _loading = old;
+            }
+        }
+
+        void CampusCapture_Click(object sender, RoutedEventArgs e)
+        {
+            SaveCampusFromUi();
+            App.Engine?.CampusAuth.OpenCaptureWindow(TbCaPortalUrl.Text.Trim());
+        }
+
+        void CampusTest_Click(object sender, RoutedEventArgs e)
+        {
+            SaveCampusFromUi();
+            App.Engine?.CampusAuth.TriggerManual();
+        }
+
+        void CampusPortal_Click(object sender, RoutedEventArgs e)
+        {
+            SaveCampusFromUi();
+            App.Engine?.CampusAuth.OpenPortalWindow();
         }
 
         // ================= 日志 =================

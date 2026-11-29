@@ -1,9 +1,10 @@
 //! 引擎线程与界面线程共享的状态。
 
-use crate::model::*;
-use crate::util::unix_now;
+use crate::campus_auth::AuthReq;
 use crate::link::CurLink;
+use crate::model::*;
 use crate::traffic::{self, Acct, TrafficSnap};
+use crate::util::unix_now;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,9 @@ pub struct Shared {
     pub acct: Mutex<Acct>,
     pub settings_dirty: AtomicBool, // 悬浮框被拖动等“后台改了设置”的情况，由保存线程落盘并通知前端
     pub overlay_target: Mutex<Option<(i32, i32)>>, // 程序最近一次设置的悬浮框位置（物理像素），用来区分“用户拖动”
+    pub campus_auth_status: Mutex<CampusAuthStatus>,
+    pub campus_auth_tx: Mutex<Option<Sender<AuthReq>>>,
+    pub campus_auth_busy: AtomicBool,
 }
 
 impl Shared {
@@ -56,6 +60,9 @@ impl Shared {
             acct: Mutex::new(Acct::new(traffic::load_store())),
             settings_dirty: AtomicBool::new(false),
             overlay_target: Mutex::new(None),
+            campus_auth_status: Mutex::new(CampusAuthStatus::default()),
+            campus_auth_tx: Mutex::new(None),
+            campus_auth_busy: AtomicBool::new(false),
         }
     }
 
@@ -86,6 +93,15 @@ impl Shared {
         if let Ok(g) = self.wake.lock() {
             if let Some(tx) = g.as_ref() {
                 let _ = tx.send(0);
+            }
+        }
+    }
+
+    /// 向校园网认证工作线程发送请求。
+    pub fn send_campus_auth(&self, req: AuthReq) {
+        if let Ok(g) = self.campus_auth_tx.lock() {
+            if let Some(tx) = g.as_ref() {
+                let _ = tx.send(req);
             }
         }
     }

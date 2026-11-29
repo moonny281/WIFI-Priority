@@ -12,6 +12,7 @@
 //!
 //! evaluate() 通过 Hw trait 取得硬件数据与探测结果，所以可以用假数据做单元测试（见 tests.rs）。
 
+use crate::campus_auth::AuthReq;
 use crate::decide::{Unusable, UnusableMap};
 use crate::model::Settings;
 use crate::state::Shared;
@@ -99,6 +100,47 @@ pub fn gateway_v4(if_index: u32) -> Option<Ipv4Addr> {
             p = (*p).Next;
         }
         None
+    }
+}
+
+/// 读取指定网卡的 IPv4 地址与 MAC 地址（供校园网 HTTP 认证模板 {{ip}} / {{mac}} 替换）。
+pub fn iface_ipv4_mac(if_index: u32) -> (String, String) {
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut len = 16 * 1024u32;
+        let mut buf = vec![0u8; len as usize];
+        let mut r = GetAdaptersAddresses(AF_INET as u32, flags, null(), buf.as_mut_ptr() as *mut _, &mut len);
+        if r == ERROR_BUFFER_OVERFLOW {
+            buf = vec![0u8; len as usize];
+            r = GetAdaptersAddresses(AF_INET as u32, flags, null(), buf.as_mut_ptr() as *mut _, &mut len);
+        }
+        if r != 0 {
+            return (String::new(), String::new());
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !p.is_null() {
+            if (*p).Anonymous1.Anonymous.IfIndex == if_index {
+                let mut ip = String::new();
+                let mut u = (*p).FirstUnicastAddress;
+                while !u.is_null() {
+                    let sa = (*u).Address.lpSockaddr as *const SOCKADDR_IN;
+                    if !sa.is_null() && (*sa).sin_family == AF_INET {
+                        ip = Ipv4Addr::from((*sa).sin_addr.S_un.S_addr.to_ne_bytes()).to_string();
+                        break;
+                    }
+                    u = (*u).Next;
+                }
+                let mlen = ((*p).PhysicalAddressLength as usize).min(8);
+                let mac = (*p).PhysicalAddress[..mlen]
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<Vec<_>>()
+                    .join(":");
+                return (ip, mac);
+            }
+            p = (*p).Next;
+        }
+        (String::new(), String::new())
     }
 }
 
@@ -432,10 +474,11 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
     Verdict::Pending
 }
 
-
 /// 链路监视线程：事件（通知）一来立即跑一轮，否则每 250 ms 一轮（平时只读硬件计数器，不发包）。
 ///  - no_net：现有句柄，标记“当前网络不可用”，Decider 据此立即回落；
 ///  - unusable：判死记录（只记判死的时间，没有计时器：之后只看扫描证据——接入点被更新过才重新当作切换目标）。
+///  - 校园网协同：命中 CampusAuth.Ssid 时，遇到 NoInternet 不判死、不回落，而是触发自动认证并持续重试；
+///    仅当更高优先级网络（如热点）出现时，决策器会自动切过去。
 pub fn spawn_monitor(
     sh: Arc<Shared>,
     cur: Arc<Mutex<Option<CurLink>>>,
@@ -450,6 +493,7 @@ pub fn spawn_monitor(
     let _ = std::thread::Builder::new().name("wifi-link".into()).spawn(move || {
         let hw = RealHw { feed: feed.clone() };
         let mut st = LinkState::default();
+        let mut was_campus = false;
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -464,13 +508,23 @@ pub fn spawn_monitor(
                 log(&format!("链路监视：{}——驱动 / 系统响应慢，监视线程改用网关 ICMP 判断", slow.join("，")));
             }
             let c = match cur.lock().unwrap().clone() {
-                Some(c) if s.internet_check => c,
+                Some(c) if s.internet_check || s.campus_auth.matches_ssid(&c.ssid) => c,
                 _ => {
+                    if was_campus {
+                        was_campus = false;
+                        sh.send_campus_auth(AuthReq::Cancel);
+                    }
                     st = LinkState::default();
                     sh.link_suspect.store(false, Ordering::Relaxed);
                     continue;
                 }
             };
+            let is_campus = s.campus_auth.matches_ssid(&c.ssid);
+            if was_campus && !is_campus {
+                sh.send_campus_auth(AuthReq::Cancel);
+            }
+            was_campus = is_campus;
+
             let now = now_ms();
             // 程序刚发出连接请求（正在切换网络）：旧连接掉线是我们自己造成的，这段时间不评估、也不判死
             if now < sh.switch_until.load(Ordering::Relaxed) {
@@ -480,8 +534,8 @@ pub fn spawn_monitor(
             if st.ssid != c.ssid || st.connected_at != c.connected_at {
                 st = LinkState::new(&c.ssid, c.connected_at, now);
             }
-            // 已经判死、而且仍然连着（没有别的网络可去）：降低复查频率，别每 250 ms 反复发探测包
-            if st.reported && now < st.recheck_at {
+            // 已经判死（或正在等待校园网重测）：降低复查频率，别每 250 ms 反复发探测包
+            if (st.reported || (is_campus && st.recheck_at > now)) && now < st.recheck_at {
                 continue;
             }
 
@@ -492,9 +546,34 @@ pub fn spawn_monitor(
             if t_eval.elapsed().as_millis() > 2500 {
                 log(&format!("链路监视本轮判定耗时 {} ms（探测被系统 / 驱动拖慢）", t_eval.elapsed().as_millis()));
             }
+
+            // 校园网协同：网关可达但公网不通（未认证或中途下线）→ 触发自动认证，不判死、不回落低优先级
+            if is_campus && verdict == Verdict::NoInternet {
+                let if_index = st.prev.map(|p| p.if_index).unwrap_or(0);
+                let reason = if st.healthy_since > 0 {
+                    "检测到校园网已下线，自动重新认证"
+                } else {
+                    "检测到校园网需要认证"
+                };
+                st.healthy_since = 0;
+                st.wan_fail = 0;
+                st.bad_since = 0;
+                st.recheck_at = now + 2500;
+                if !sh.campus_auth_busy.load(Ordering::Relaxed) {
+                    sh.send_campus_auth(AuthReq::Auto {
+                        ssid: c.ssid.clone(),
+                        if_index,
+                        reason: reason.to_string(),
+                    });
+                }
+                continue;
+            }
+
             let dead_reason: Option<&'static str> = match verdict {
-                Verdict::LinkDead(why) => Some(why),
-                Verdict::NoInternet => Some("已连接，网关可达但公网不通"),
+                Verdict::LinkDead(why) if s.internet_check => Some(why),
+                Verdict::LinkDead(_) => None,
+                Verdict::NoInternet if s.internet_check => Some("已连接，网关可达但公网不通"),
+                Verdict::NoInternet => None,
                 Verdict::Healthy => {
                     if st.healthy_since == 0 {
                         st.healthy_since = now;
@@ -542,7 +621,6 @@ pub fn spawn_monitor(
                     };
                     log(&format!("{} 不可用：{}（{}），回落到下一个网络；扫描确认它的接入点又被更新（还在）后才会再次尝试", c.ssid, why, took));
                     sh.wake();
-
                 }
                 st.recheck_at = now + 2000;
             }

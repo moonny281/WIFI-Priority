@@ -424,7 +424,12 @@ impl<H: Host> Engine<H> {
             let mut since = now_ms();
             loop {
                 std::thread::sleep(Duration::from_secs(3));
-                let enabled = sh.settings.lock().map(|s| s.internet_check).unwrap_or(false);
+                let (enabled, is_campus) = {
+                    let s = sh.settings.lock().unwrap();
+                    let cur_s = cur.lock().ok().and_then(|g| g.clone());
+                    let ic = cur_s.as_deref().map_or(false, |x| s.campus_auth.matches_ssid(x));
+                    (s.internet_check || ic, ic)
+                };
                 let ssid = cur.lock().ok().and_then(|g| g.clone());
                 // 原生模式下由链路监视线程负责（硬件读数 + 绑定网卡的探测），这里只在 netsh 兼容模式下工作
                 let native = sh.native_mode.load(std::sync::atomic::Ordering::Relaxed);
@@ -456,8 +461,16 @@ impl<H: Host> Engine<H> {
                 } else {
                     fail += 1;
                     if fail >= 3 {
-                        // 连续 3 次（约 9 秒）都不通才回退
                         fail = 0;
+                        if is_campus {
+                            sh.send_campus_auth(crate::campus_auth::AuthReq::Auto {
+                                ssid: ssid.clone(),
+                                if_index: 0,
+                                reason: "检测到校园网需要认证".into(),
+                            });
+                            continue;
+                        }
+                        // 连续 3 次（约 9 秒）都不通才回退
                         let mut newly = false;
                         if let Ok(mut g) = no_net.lock() {
                             if g.as_deref() != Some(ssid.as_str()) {

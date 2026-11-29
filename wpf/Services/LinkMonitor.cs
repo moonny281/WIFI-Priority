@@ -52,6 +52,10 @@ namespace WifiPriority.Services
         public Action<string> ReportHealthy;
         /// <summary>健康满 30 秒：清零该网络的退避等级。</summary>
         public Action<string> ClearBackoff;
+        /// <summary>校园网未认证或中途下线时触发自动认证（不判死、不回落低优先级）。</summary>
+        public Action<string, int, string> OnCampusNoInternet;
+        /// <summary>切换离开校园网时取消进行中的后台认证。</summary>
+        public Action OnLeftCampus;
 
         public LinkMonitor(AppSettings s)
         {
@@ -78,7 +82,8 @@ namespace WifiPriority.Services
         NetworkInterface _ni;
         long _niAt = -100000;
         string _why;
-        bool _blindLogged, _suspectNow;
+        bool _blindLogged, _suspectNow, _wasCampus;
+        int _lastIfIndex;
         Task _pending;   // 上一次没完成的限时读取：它还没返回就不再发起新的（避免线程池被一个卡住的系统调用堆满）
 
         /// <summary>在后台任务里执行 f，限时 ms 毫秒；超时返回 (false, default)，后台任务继续跑（下次先看它完成没有）。</summary>
@@ -116,14 +121,21 @@ namespace WifiPriority.Services
                 try
                 {
                     var cur = GetCurrent?.Invoke();
-                    if (cur == null || !_s.InternetCheck) { _ssid = null; SetSuspect?.Invoke(false); continue; }
+                    bool isCampus = cur != null && _s.CampusAuth != null && _s.CampusAuth.MatchesSsid(cur.Ssid);
+                    if (cur == null || (!_s.InternetCheck && !isCampus))
+                    {
+                        if (_wasCampus) { _wasCampus = false; OnLeftCampus?.Invoke(); }
+                        _ssid = null; SetSuspect?.Invoke(false); continue;
+                    }
+                    if (_wasCampus && !isCampus) OnLeftCampus?.Invoke();
+                    _wasCampus = isCampus;
                     long now = Now;
                     // 程序刚发出连接请求（正在切换网络）：旧连接掉线是我们自己造成的，这段时间不评估、也不判死
                     if (IsSwitching?.Invoke() ?? false) { _ssid = null; continue; }
                     if (_ssid != cur.Ssid || _connAt != cur.ConnectedAt) Reset(cur, now);
 
                     // 已经判死、而且仍然连着（没有别的网络可去）：降低复查频率，别每 250 ms 反复发探测包
-                    if (_reported && now < _recheckAt) continue;
+                    if ((_reported || (isCampus && _recheckAt > now)) && now < _recheckAt) continue;
 
                     var v = await EvaluateAsync(cur.IfGuid, now);
                     SetSuspect?.Invoke(_suspectNow && !_reported);
@@ -133,7 +145,14 @@ namespace WifiPriority.Services
                         if (_reported) { _reported = false; ReportHealthy?.Invoke(_ssid); }
                         if (now - _healthySince > 30000) ClearBackoff?.Invoke(_ssid);
                     }
-                    else if (v == Verdict.LinkDead || v == Verdict.NoInternet)
+                    else if (isCampus && v == Verdict.NoInternet)
+                    {
+                        string reason = _healthySince > 0 ? "检测到校园网已下线，自动重新认证" : "检测到校园网需要认证";
+                        _healthySince = 0; _wanFail = 0; _badSince = 0;
+                        _recheckAt = now + 2500;
+                        OnCampusNoInternet?.Invoke(cur.Ssid, _lastIfIndex, reason);
+                    }
+                    else if (_s.InternetCheck && (v == Verdict.LinkDead || v == Verdict.NoInternet))
                     {
                         // 判定期间（探测可能花了一两秒）程序可能已经切走了：确认引擎当前连接仍然是这一个，才报告
                         var again = GetCurrent?.Invoke();
@@ -230,7 +249,7 @@ namespace WifiPriority.Services
             }
 
             int ifIndex;
-            try { ifIndex = _ni.GetIPProperties().GetIPv4Properties().Index; }
+            try { ifIndex = _ni.GetIPProperties().GetIPv4Properties().Index; _lastIfIndex = ifIndex; }
             catch { return Verdict.Pending; }
 
             // 起点是“最后一次收到数据”（墙钟），不是“发现异常的那一拍”：真实断线到判死的时间才算得准

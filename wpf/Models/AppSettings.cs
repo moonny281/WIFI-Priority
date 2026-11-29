@@ -1,10 +1,69 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 namespace WifiPriority.Models
 {
+    /// <summary>校园网自动认证配置（与 Tauri 版 CampusAuthConfig 字段名完全一致，PascalCase）。</summary>
+    public class CampusAuthConfig
+    {
+        public bool Enabled { get; set; } = false;
+        public string Ssid { get; set; } = "";
+        public string Mode { get; set; } = "WebView";           // "WebView" | "Http"
+        public string PortalUrl { get; set; } = "";
+        public string Username { get; set; } = "";
+        public string Password { get; set; } = "";              // 落盘时经 DPAPI 加密为 "dpapi:<base64>"
+        public string Isp { get; set; } = "";
+        public int RetryIntervalSec { get; set; } = 15;
+        public string UserSelector { get; set; } = "";
+        public string PassSelector { get; set; } = "";
+        public string SubmitSelector { get; set; } = "";
+        public string HttpUrl { get; set; } = "";
+        public string HttpMethod { get; set; } = "POST";        // "POST" | "GET"
+        public string HttpContentType { get; set; } = "application/x-www-form-urlencoded";
+        public string HttpHeaders { get; set; } = "";
+        public string HttpBody { get; set; } = "";
+        public string HttpSuccessKeyword { get; set; } = "";
+
+        public void Sanitize()
+        {
+            Ssid = (Ssid ?? "").Trim();
+            PortalUrl = (PortalUrl ?? "").Trim();
+            Username = (Username ?? "").Trim();
+            Password = Password ?? "";
+            Isp = (Isp ?? "").Trim();
+            if (RetryIntervalSec < 5) RetryIntervalSec = 5;
+            if (RetryIntervalSec > 300) RetryIntervalSec = 300;
+            if (Mode != "WebView" && Mode != "Http") Mode = "WebView";
+            HttpMethod = string.Equals((HttpMethod ?? "").Trim(), "GET", StringComparison.OrdinalIgnoreCase) ? "GET" : "POST";
+            if (string.IsNullOrWhiteSpace(HttpContentType)) HttpContentType = "application/x-www-form-urlencoded";
+            UserSelector = UserSelector ?? "";
+            PassSelector = PassSelector ?? "";
+            SubmitSelector = SubmitSelector ?? "";
+            HttpUrl = (HttpUrl ?? "").Trim();
+            HttpHeaders = HttpHeaders ?? "";
+            HttpBody = HttpBody ?? "";
+            HttpSuccessKeyword = HttpSuccessKeyword ?? "";
+        }
+
+        public bool MatchesSsid(string ssid) =>
+            Enabled && !string.IsNullOrEmpty(Ssid) && !string.IsNullOrEmpty(ssid)
+            && string.Equals(Ssid, ssid.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        public CampusAuthConfig Clone() => (CampusAuthConfig)MemberwiseClone();
+    }
+
+    public class CampusAuthStatus
+    {
+        public string State { get; set; } = "idle"; // idle / authenticating / capturing / ok / failed
+        public string Message { get; set; } = "尚未触发认证";
+        public long LastAt { get; set; } = 0;
+        public int RetryCount { get; set; } = 0;
+    }
+
     public class AppSettings
     {
         // 优先级列表（越靠前优先级越高，保存的是 WiFi 名称 SSID，要求与系统配置文件名一致）
@@ -54,11 +113,93 @@ namespace WifiPriority.Models
         public int MinConnectSignal { get; set; } = 50;   // 连接任何“新网络”所需的最低信号（%）；低于它不会去连
         public bool StaleFilter { get; set; } = true;     // 忽略 Windows 缓存里已经消失的网络（关掉的热点）
         public string OverlayLayer { get; set; } = "Top";  // Top = 悬浮在所有窗口之上；Desktop = 只在桌面
+
+        // v1.3.0 校园网自动认证
+        public CampusAuthConfig CampusAuth { get; set; } = new CampusAuthConfig();
+    }
+
+    /// <summary>Windows DPAPI 加密辅助（与 Tauri 版 util.rs 的 CryptProtectData 互通，避免密码明文落盘）。</summary>
+    public static class DpapiHelper
+    {
+        const string Prefix = "dpapi:";
+        const int CryptProtectUiForbidden = 0x1;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DATA_BLOB { public int cbData; public IntPtr pbData; }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool CryptProtectData(
+            ref DATA_BLOB pDataIn, string szDataDescr, IntPtr pOptionalEntropy,
+            IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool CryptUnprotectData(
+            ref DATA_BLOB pDataIn, IntPtr ppszDataDescr, IntPtr pOptionalEntropy,
+            IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, out DATA_BLOB pDataOut);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr hMem);
+
+        public static string Encrypt(string plain)
+        {
+            if (string.IsNullOrEmpty(plain) || plain.StartsWith(Prefix, StringComparison.Ordinal)) return plain ?? "";
+            byte[] raw = Encoding.UTF8.GetBytes(plain);
+            IntPtr inPtr = Marshal.AllocHGlobal(raw.Length);
+            try
+            {
+                Marshal.Copy(raw, 0, inPtr, raw.Length);
+                var inBlob = new DATA_BLOB { cbData = raw.Length, pbData = inPtr };
+                if (CryptProtectData(ref inBlob, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var outBlob)
+                    && outBlob.pbData != IntPtr.Zero)
+                {
+                    try
+                    {
+                        byte[] enc = new byte[outBlob.cbData];
+                        Marshal.Copy(outBlob.pbData, enc, 0, outBlob.cbData);
+                        return Prefix + Convert.ToBase64String(enc);
+                    }
+                    finally { LocalFree(outBlob.pbData); }
+                }
+            }
+            catch { }
+            finally { Marshal.FreeHGlobal(inPtr); }
+            return plain;
+        }
+
+        public static string Decrypt(string stored)
+        {
+            if (string.IsNullOrEmpty(stored)) return "";
+            if (!stored.StartsWith(Prefix, StringComparison.Ordinal)) return stored;
+            try
+            {
+                byte[] raw = Convert.FromBase64String(stored.Substring(Prefix.Length));
+                IntPtr inPtr = Marshal.AllocHGlobal(raw.Length);
+                try
+                {
+                    Marshal.Copy(raw, 0, inPtr, raw.Length);
+                    var inBlob = new DATA_BLOB { cbData = raw.Length, pbData = inPtr };
+                    if (CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, CryptProtectUiForbidden, out var outBlob)
+                        && outBlob.pbData != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            byte[] dec = new byte[outBlob.cbData];
+                            Marshal.Copy(outBlob.pbData, dec, 0, outBlob.cbData);
+                            return Encoding.UTF8.GetString(dec);
+                        }
+                        finally { LocalFree(outBlob.pbData); }
+                    }
+                }
+                finally { Marshal.FreeHGlobal(inPtr); }
+            }
+            catch { }
+            return "";
+        }
     }
 
     public static class SettingsStore
     {
-        const int CurrentSchema = 6;
+        const int CurrentSchema = 7;
 
         /// <summary>启动时把旧配置里的“频段策略”从 Global 迁移成了 Same（引擎启动后写一条日志告知用户）。</summary>
         public static bool BandPolicyMigrated;
@@ -83,6 +224,7 @@ namespace WifiPriority.Models
                     if (s != null)
                     {
                         if (s.Priorities == null) s.Priorities = new List<string>();
+                        if (s.CampusAuth == null) s.CampusAuth = new CampusAuthConfig();
                         if (s.SchemaVersion < CurrentSchema)
                         {
                             if (s.SchemaVersion < 2)
@@ -92,31 +234,26 @@ namespace WifiPriority.Models
                                 s.ConfirmMs = 400;
                                 s.CooldownSec = 8;
                             }
-                            // v1.1.3：旧默认“全局偏好频段优先”会让当前的 5G 网络排到列表里更靠前的 2.4G 网络之前，
-                            // 于是更高优先级的网络出现时“最优”仍是当前网络，永远不切换。改为列表顺序绝对优先。
                             if (s.BandPolicy == "Global")
                             {
                                 s.BandPolicy = "Same";
                                 BandPolicyMigrated = true;
                             }
-                            // v1.1.8：新的联网检测不会再把刚连上的热点误判成“无法上网”，默认开启
                             if (s.SchemaVersion < 4 && !s.InternetCheck)
                             {
                                 s.InternetCheck = true;
                                 InternetCheckMigrated = true;
                             }
-                            // v1.2.0：回落更快。只迁移还停留在旧默认值上的设置，用户自己改过的不动
                             if (s.SchemaVersion < 5)
                             {
                                 if (s.StallMs == 1500) s.StallMs = 1000;
                                 if (s.HeartbeatMs == 2000) s.HeartbeatMs = 1500;
                                 if (s.DiscGraceMs == 1200) s.DiscGraceMs = 400;
                             }
-                            // v1.2.3：热点关闭时常常是手机先断上游、接入点还活着一小会儿——网关 ICMP 通、只有公网探测会失败，
-                            // 所以公网探测间隔 8 → 4 秒。只迁移还停留在旧默认值上的设置
                             if (s.SchemaVersion < 6 && s.WanIntervalSec == 8) s.WanIntervalSec = 4;
                             s.SchemaVersion = CurrentSchema;
                         }
+                        s.CampusAuth.Password = DpapiHelper.Decrypt(s.CampusAuth.Password);
                         Sanitize(s);
                         return s;
                     }
@@ -138,6 +275,8 @@ namespace WifiPriority.Models
             s.IpWaitMs = Clamp(s.IpWaitMs, 2000, 30000);
             s.DiscGraceMs = Clamp(s.DiscGraceMs, 0, 5000);
             if (s.HuntScanMs != 0) s.HuntScanMs = Clamp(s.HuntScanMs, 300, 10000);
+            if (s.CampusAuth == null) s.CampusAuth = new CampusAuthConfig();
+            s.CampusAuth.Sanitize();
         }
 
         public static void Save(AppSettings s)
@@ -147,7 +286,19 @@ namespace WifiPriority.Models
                 try
                 {
                     Directory.CreateDirectory(Dir);
-                    File.WriteAllText(FilePath, JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true }));
+                    // 序列化前对密码做 DPAPI 加密，避免明文落盘，同时不修改内存里的明文
+                    string plainPwd = s.CampusAuth?.Password ?? "";
+                    if (s.CampusAuth != null) s.CampusAuth.Password = DpapiHelper.Encrypt(plainPwd);
+                    string json;
+                    try
+                    {
+                        json = JsonSerializer.Serialize(s, new JsonSerializerOptions { WriteIndented = true });
+                    }
+                    finally
+                    {
+                        if (s.CampusAuth != null) s.CampusAuth.Password = plainPwd;
+                    }
+                    File.WriteAllText(FilePath, json);
                 }
                 catch { }
             }

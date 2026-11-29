@@ -5,13 +5,103 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
-pub const CURRENT_SCHEMA: i64 = 6;
+pub const CURRENT_SCHEMA: i64 = 7;
 
 /// 启动时从旧配置迁移过“频段策略”（Global → Same）的标记，引擎启动后写一条日志告知用户。
 pub static BAND_POLICY_MIGRATED: AtomicBool = AtomicBool::new(false);
 
 /// 启动时从旧配置迁移过“联网检测默认开启”（schema < 4）的标记，引擎启动后写一条日志告知用户。
 pub static INTERNET_CHECK_MIGRATED: AtomicBool = AtomicBool::new(false);
+
+/// 校园网自动认证配置（与 WPF 版 CampusAuthConfig 字段名完全一致，PascalCase）。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct CampusAuthConfig {
+    pub enabled: bool,
+    pub ssid: String,                 // 指定需要自动认证的校园网 WiFi 名称
+    pub mode: String,                 // "WebView"（隐藏 WebView2 自动填表）| "Http"（HTTP 直连请求）
+    pub portal_url: String,           // 固定认证页面链接；留空则自动探测重定向地址
+    pub username: String,             // 账号
+    pub password: String,             // 密码（落盘时经 DPAPI 加密为 "dpapi:<base64>"）
+    pub isp: String,                  // 可选：运营商关键词（移动/电信/联通等），WebView 模式下自动选择
+    pub retry_interval_sec: i64,      // 认证失败/掉线后重试间隔（秒，5–300）
+    pub user_selector: String,        // 可选/抓取：账号框 CSS 选择器
+    pub pass_selector: String,        // 可选/抓取：密码框 CSS 选择器
+    pub submit_selector: String,      // 可选/抓取：登录按钮 CSS 选择器
+    pub http_url: String,             // HTTP 直连模式：认证请求 URL（支持 {{user}}, {{pass}}, {{ip}}, {{mac}}）
+    pub http_method: String,          // "POST" | "GET"
+    pub http_content_type: String,    // 请求 Content-Type
+    pub http_headers: String,         // 额外请求头，每行 Key: Value
+    pub http_body: String,            // POST 请求体模板（支持 {{user}}, {{pass}}, {{ip}}, {{mac}}）
+    pub http_success_keyword: String, // 可选：响应包含此关键字即视为认证成功
+}
+
+impl Default for CampusAuthConfig {
+    fn default() -> Self {
+        CampusAuthConfig {
+            enabled: false,
+            ssid: String::new(),
+            mode: "WebView".into(),
+            portal_url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            isp: String::new(),
+            retry_interval_sec: 15,
+            user_selector: String::new(),
+            pass_selector: String::new(),
+            submit_selector: String::new(),
+            http_url: String::new(),
+            http_method: "POST".into(),
+            http_content_type: "application/x-www-form-urlencoded".into(),
+            http_headers: String::new(),
+            http_body: String::new(),
+            http_success_keyword: String::new(),
+        }
+    }
+}
+
+impl CampusAuthConfig {
+    pub fn sanitize(&mut self) {
+        self.ssid = self.ssid.trim().to_string();
+        self.portal_url = self.portal_url.trim().to_string();
+        self.username = self.username.trim().to_string();
+        self.isp = self.isp.trim().to_string();
+        self.retry_interval_sec = self.retry_interval_sec.clamp(5, 300);
+        if !matches!(self.mode.as_str(), "WebView" | "Http") {
+            self.mode = "WebView".into();
+        }
+        let m = self.http_method.trim().to_ascii_uppercase();
+        self.http_method = if m == "GET" { "GET".into() } else { "POST".into() };
+        if self.http_content_type.trim().is_empty() {
+            self.http_content_type = "application/x-www-form-urlencoded".into();
+        }
+    }
+
+    pub fn matches_ssid(&self, ssid: &str) -> bool {
+        self.enabled && !self.ssid.is_empty() && self.ssid.eq_ignore_ascii_case(ssid.trim())
+    }
+}
+
+/// 校园网认证运行状态（推送给前端显示）。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CampusAuthStatus {
+    pub state: String,   // "idle" | "authenticating" | "capturing" | "ok" | "failed"
+    pub message: String,
+    pub last_at: i64,    // unix 秒，0 = 从未执行
+    pub retry_count: u32,
+}
+
+impl Default for CampusAuthStatus {
+    fn default() -> Self {
+        CampusAuthStatus {
+            state: "idle".into(),
+            message: "尚未触发认证".into(),
+            last_at: 0,
+            retry_count: 0,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "PascalCase", default)]
@@ -60,6 +150,9 @@ pub struct Settings {
     pub overlay_x: f64,
     pub overlay_y: f64,
     pub overlay_layer: String, // Top = 悬浮在所有窗口之上；Desktop = 只在桌面
+
+    // v1.3.0 校园网自动认证
+    pub campus_auth: CampusAuthConfig,
 }
 
 impl Default for Settings {
@@ -99,6 +192,7 @@ impl Default for Settings {
             overlay_x: 0.0,
             overlay_y: 0.0,
             overlay_layer: "Top".into(),
+            campus_auth: CampusAuthConfig::default(),
         }
     }
 }
@@ -198,6 +292,7 @@ impl Settings {
             self.overlay_layer = "Top".into();
         }
         self.priorities.retain(|s| !s.trim().is_empty());
+        self.campus_auth.sanitize();
     }
 }
 

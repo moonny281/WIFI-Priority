@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod campus_auth;
 mod commands;
 mod decide;
 mod engine;
@@ -83,6 +84,10 @@ fn main() {
             commands::get_info,
             commands::get_settings,
             commands::update_settings,
+            commands::get_campus_auth_status,
+            commands::campus_auth_test,
+            commands::campus_auth_capture,
+            commands::campus_auth_open_portal,
             commands::get_status,
             commands::get_traffic,
             commands::get_traffic_stats,
@@ -105,6 +110,7 @@ fn main() {
             tray::build(&handle, &sh)?;
             ops::settings_changed(&handle, &sh); // 应用主题、悬浮框、托盘勾选
 
+            campus_auth::spawn(handle.clone(), sh.clone()); // 校园网自动认证后台工作线程
             engine::spawn(Arc::new(TauriHost { app: handle.clone(), sh: sh.clone() }), sh.clone());
             traffic::spawn(handle.clone(), sh.clone(), sh.cur_link.clone()); // 实时流量与用量统计
 

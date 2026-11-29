@@ -3,7 +3,7 @@ import logoUrl from './assets/logo.png';
 import { listen } from '@tauri-apps/api/event';
 import {
   api, applyTheme, barsHtml, bandName, escapeHtml, fmtBytes, fmtDuration, fmtRate, level,
-  type Info, type Nearby, type Settings, type Status, type Traffic,
+  type CampusAuthConfig, type CampusAuthStatus, type Info, type Nearby, type Settings, type Status, type Traffic,
 } from './common';
 
 // ====================== 页面骨架 ======================
@@ -15,6 +15,7 @@ const TEMPLATE = `
     <button class="nav-item active" data-page="overview">概览</button>
     <button class="nav-item" data-page="priority">优先级</button>
     <button class="nav-item" data-page="nearby">附近网络</button>
+    <button class="nav-item" data-page="campus">校园网认证</button>
     <button class="nav-item" data-page="traffic">流量</button>
     <button class="nav-item" data-page="overlay">桌面悬浮框</button>
     <button class="nav-item" data-page="settings">设置</button>
@@ -70,6 +71,112 @@ const TEMPLATE = `
       <h1 style="margin-bottom:4px">附近网络</h1>
       <div class="sub" id="near-count" style="margin-bottom:14px"></div>
       <div class="list" id="near-list"></div>
+    </section>
+
+    <!-- 校园网认证 -->
+    <section class="page" id="page-campus">
+      <h1 style="margin-bottom:4px">校园网认证</h1>
+      <div class="sub" style="margin-bottom:14px">指定一个校园网 WiFi，未认证或使用中途掉线时自动认证并定时重试；仅当更高优先级网络（如手机热点）出现时才自动切换。</div>
+
+      <div class="card">
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px">
+          <span class="pill" id="ca-pill">待机</span>
+          <span class="sub" id="ca-status-text">尚未触发认证</span>
+        </div>
+        <div class="btns mt12">
+          <button class="accent" id="btn-ca-capture">内置登录并抓取凭证</button>
+          <button id="btn-ca-test">立即测试认证</button>
+          <button id="btn-ca-portal">打开认证页</button>
+        </div>
+        <div class="sub hint">推荐使用“内置登录并抓取凭证”：在弹出的窗口里登录一次校园网，软件会自动记录账号、密码（DPAPI 加密保存）、表单选择器与 HTTP 登录请求模板。</div>
+      </div>
+
+      <div class="card">
+        <label class="switch"><input type="checkbox" data-campus="Enabled" /><span>启用校园网自动认证（掉线自动重连，失败持续重试不回落低优先级）</span></label>
+        <div class="mt14">
+          <label class="cap">指定校园网 WiFi 名称 (SSID)</label>
+          <div class="ssid-row">
+            <input type="text" id="ca-ssid" data-campus="Ssid" placeholder="输入校园网名称，或从右侧选择" spellcheck="false" />
+            <select id="ca-ssid-pick" style="width:190px"><option value="">从已知网络选择…</option></select>
+          </div>
+        </div>
+        <div class="mt12">
+          <label class="cap">认证页面链接（固定认证页 URL；留空则自动探测重定向地址）</label>
+          <input type="text" id="ca-portal-url" data-campus="PortalUrl" placeholder="例如 http://10.0.0.1/ 或 http://login.school.edu.cn/" spellcheck="false" />
+        </div>
+        <div class="grid2 mt12">
+          <div>
+            <label class="cap">账号</label>
+            <input type="text" data-campus="Username" placeholder="学号 / 校园网账号" spellcheck="false" />
+          </div>
+          <div>
+            <label class="cap">密码（本地 DPAPI 加密存储）</label>
+            <input type="password" data-campus="Password" placeholder="校园网密码" />
+          </div>
+        </div>
+        <div class="grid2 mt12">
+          <div>
+            <label class="cap">运营商关键词（可选，如 移动 / 电信 / 联通）</label>
+            <input type="text" data-campus="Isp" placeholder="留空表示不选择运营商" spellcheck="false" />
+          </div>
+          <div>
+            <label class="cap">认证失败/掉线后重试间隔（秒，5–300）</label>
+            <input type="number" min="5" max="300" data-campus="RetryIntervalSec" style="width:100%;text-align:left" />
+          </div>
+        </div>
+        <div class="mt14" style="margin-bottom:8px">认证方式</div>
+        <div class="seg" data-campus-seg="Mode">
+          <button data-value="WebView">自动填表（WebView2，通用推荐）</button>
+          <button data-value="Http">HTTP 直连（极速、零 WebView）</button>
+        </div>
+        <div class="sub hint" id="ca-mode-hint"></div>
+      </div>
+
+      <div class="card">
+        <details class="fold" id="ca-adv">
+          <summary>高级与抓取参数（表单选择器 / HTTP 直连模板）</summary>
+          <div class="sub" style="margin-bottom:10px">使用“内置登录并抓取凭证”后会自动填充以下参数；HTTP 模板支持占位符 <code>{{user}}</code>、<code>{{pass}}</code>、<code>{{user_url}}</code>、<code>{{pass_url}}</code>、<code>{{ip}}</code>、<code>{{mac}}</code>。</div>
+          <div class="grid2">
+            <div><label class="cap">账号框 CSS 选择器</label><input type="text" data-campus="UserSelector" placeholder="自动识别或抓取填充" spellcheck="false" /></div>
+            <div><label class="cap">密码框 CSS 选择器</label><input type="text" data-campus="PassSelector" placeholder="自动识别或抓取填充" spellcheck="false" /></div>
+          </div>
+          <div class="mt12">
+            <label class="cap">登录按钮 CSS 选择器</label>
+            <input type="text" data-campus="SubmitSelector" placeholder="自动识别或抓取填充" spellcheck="false" />
+          </div>
+          <div class="grid2 mt14">
+            <div>
+              <label class="cap">HTTP 请求方式</label>
+              <div class="seg" data-campus-seg="HttpMethod">
+                <button data-value="POST">POST</button>
+                <button data-value="GET">GET</button>
+              </div>
+            </div>
+            <div>
+              <label class="cap">Content-Type</label>
+              <input type="text" data-campus="HttpContentType" placeholder="application/x-www-form-urlencoded" spellcheck="false" />
+            </div>
+          </div>
+          <div class="mt12">
+            <label class="cap">HTTP 认证接口 URL</label>
+            <input type="text" data-campus="HttpUrl" placeholder="例如 http://10.0.0.1/drcom/login?..." spellcheck="false" />
+          </div>
+          <div class="mt12">
+            <label class="cap">HTTP 请求体模板（POST 时发送）</label>
+            <textarea data-campus="HttpBody" placeholder="例如 DDDDD={{user_url}}&upass={{pass_url}}&0MKKey=123456"></textarea>
+          </div>
+          <div class="grid2 mt12">
+            <div>
+              <label class="cap">额外请求头（每行 Key: Value）</label>
+              <textarea data-campus="HttpHeaders" placeholder="可选，例如 Referer: http://10.0.0.1/"></textarea>
+            </div>
+            <div>
+              <label class="cap">响应成功关键字（可选）</label>
+              <input type="text" data-campus="HttpSuccessKeyword" placeholder="留空则直接复测公网连通性" spellcheck="false" />
+            </div>
+          </div>
+        </details>
+      </div>
     </section>
 
     <!-- 桌面悬浮框 -->
@@ -179,6 +286,7 @@ let settings: Settings;
 let info: Info;
 let status: Status | null = null;
 let lastSwitch = '尚无切换记录';
+let campusStatus: CampusAuthStatus = { state: 'idle', message: '尚未触发认证', lastAt: 0, retryCount: 0 };
 let dragging = false;
 
 // ====================== 列表的“原地更新” ======================
@@ -346,6 +454,77 @@ function bandHint(): string {
 }
 
 /** 把 settings 同步到所有带 data-setting 的控件上。 */
+
+function renderCampusAuthStatus(): void {
+  const pill = $('#ca-pill');
+  const txt = $('#ca-status-text');
+  if (!pill || !txt) return;
+  const st = campusStatus;
+  const map: Record<string, [string, string]> = {
+    idle: ['待机', ''],
+    authenticating: ['认证中', 'run'],
+    capturing: ['抓取中', 'run'],
+    ok: ['已就绪', 'ok'],
+    failed: ['重试中', 'bad'],
+  };
+  const [label, cls] = map[st.state] ?? ['待机', ''];
+  pill.textContent = label;
+  pill.className = cls ? `pill ${cls}` : 'pill';
+  const ts = st.lastAt > 0 ? `（${fmtTime(st.lastAt)}）` : '';
+  setText(txt, `${st.message}${ts}`);
+}
+
+function refreshCampusSsidPicker(): void {
+  const sel = $<HTMLSelectElement>('#ca-ssid-pick');
+  if (!sel) return;
+  const set = new Set<string>();
+  if (status?.connected && status.ssid) set.add(status.ssid);
+  settings.Priorities.forEach((s) => set.add(s));
+  status?.nearby.forEach((n) => set.add(n.ssid));
+  const list = Array.from(set);
+  const curOpts = Array.from(sel.options).slice(1).map((o) => o.value);
+  if (curOpts.length === list.length && curOpts.every((v, i) => v === list[i])) return;
+  sel.innerHTML = '<option value="">从已知网络选择…</option>' + list.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+}
+
+function syncCampusUi(): void {
+  const c = settings.CampusAuth;
+  if (!c) return;
+  document.querySelectorAll<HTMLElement>('[data-campus]').forEach((el) => {
+    const key = el.dataset.campus as keyof CampusAuthConfig;
+    const val = c[key];
+    if (el instanceof HTMLInputElement) {
+      if (el.type === 'checkbox') el.checked = Boolean(val);
+      else if (document.activeElement !== el) el.value = String(val ?? '');
+    } else if (el instanceof HTMLTextAreaElement) {
+      if (document.activeElement !== el) el.value = String(val ?? '');
+    }
+  });
+  document.querySelectorAll<HTMLElement>('[data-campus-seg]').forEach((seg) => {
+    const key = seg.dataset.campusSeg as keyof CampusAuthConfig;
+    const val = String(c[key] ?? '');
+    seg.querySelectorAll<HTMLButtonElement>('button').forEach((b) => b.classList.toggle('on', b.dataset.value === val));
+  });
+  setText(
+    $('#ca-mode-hint'),
+    c.Mode === 'Http'
+      ? 'HTTP 直连：直接向抓到的认证接口发包，毫秒级完成、零 WebView 占用；请先点击上方“内置登录并抓取凭证”或在下方填写接口参数。'
+      : '自动填表（推荐）：后台拉起隐藏 WebView2 自动输入账号密码并提交，兼容前端 JS 加密和动态参数，完成后立刻销毁释放内存。',
+  );
+  if (c.Mode === 'Http' && !c.HttpUrl) {
+    const adv = $<HTMLDetailsElement>('#ca-adv');
+    if (adv) adv.open = true;
+  }
+}
+
+async function patchCampus(p: Partial<CampusAuthConfig>): Promise<void> {
+  settings = await api.updateSettings({ CampusAuth: p });
+  syncSettingsUi();
+  campusStatus = await api.getCampusAuthStatus();
+  renderCampusAuthStatus();
+  renderAll();
+}
+
 function syncSettingsUi(): void {
   document.querySelectorAll<HTMLElement>('[data-setting]').forEach((el) => {
     const key = el.dataset.setting as keyof Settings;
@@ -364,6 +543,7 @@ function syncSettingsUi(): void {
   setText($('#ov-opacity-text'), `${Math.round(settings.OverlayOpacity * 100)}%`);
   setText($('#ov-scale-text'), `${Math.round(settings.OverlayScale * 100)}%`);
   setText($('#band-hint'), bandHint());
+  syncCampusUi();
   applyTheme(settings.Theme);
 }
 
@@ -380,6 +560,7 @@ function renderAll(): void {
   renderOverview();
   renderPriority();
   renderNearby();
+  refreshCampusSsidPicker();
 }
 
 async function patch(p: Partial<Settings>): Promise<void> {
@@ -541,6 +722,56 @@ function wire(): void {
     }
   });
 
+
+  // 校园网认证控件
+  document.addEventListener('change', (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement)) return;
+    const key = t.dataset.campus as keyof CampusAuthConfig | undefined;
+    if (!key) return;
+    const value: unknown = t instanceof HTMLInputElement && t.type === 'checkbox'
+      ? t.checked
+      : t instanceof HTMLInputElement && t.type === 'number'
+        ? Number(t.value)
+        : t.value;
+    void patchCampus({ [key]: value } as Partial<CampusAuthConfig>);
+  });
+  document.addEventListener('click', (e) => {
+    const t = e.target as HTMLElement;
+    const cseg = t.closest<HTMLElement>('.seg[data-campus-seg]');
+    const cbtn = t.closest<HTMLButtonElement>('.seg button[data-value]');
+    if (cseg && cbtn) {
+      const key = cseg.dataset.campusSeg as keyof CampusAuthConfig;
+      void patchCampus({ [key]: cbtn.dataset.value } as Partial<CampusAuthConfig>);
+    }
+  });
+  $('#ca-ssid-pick').addEventListener('change', (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    if (v) {
+      $<HTMLInputElement>('#ca-ssid').value = v;
+      void patchCampus({ Ssid: v });
+      (e.target as HTMLSelectElement).value = '';
+    }
+  });
+  $('#btn-ca-capture').addEventListener('click', async () => {
+    const url = $<HTMLInputElement>('#ca-portal-url').value.trim();
+    try {
+      await api.campusAuthCapture(url || undefined);
+    } catch (err) {
+      campusStatus = { state: 'failed', message: String(err), lastAt: Math.floor(Date.now() / 1000), retryCount: 0 };
+      renderCampusAuthStatus();
+    }
+  });
+  $('#btn-ca-test').addEventListener('click', () => void api.campusAuthTest());
+  $('#btn-ca-portal').addEventListener('click', async () => {
+    try {
+      await api.campusAuthOpenPortal();
+    } catch (err) {
+      campusStatus = { state: 'failed', message: String(err), lastAt: Math.floor(Date.now() / 1000), retryCount: 0 };
+      renderCampusAuthStatus();
+    }
+  });
+
   // 日志
   $('#btn-clear-log').addEventListener('click', async () => {
     await api.clearLogs();
@@ -631,6 +862,7 @@ async function init(): Promise<void> {
     scheduleRender();
   });
   await listen<string>('log', (e) => addLog(e.payload));
+  await listen<CampusAuthStatus>('campus-auth-status', (e) => { campusStatus = e.payload; renderCampusAuthStatus(); });
   // 流量页：实时卡片靠 "traffic" 事件；两张表在页面可见时每 2 秒刷新一次（不可见就不查，省资源）
   renderTrafficNow(await api.getTraffic());
   await listen<Traffic>('traffic', (e) => renderTrafficNow(e.payload));
@@ -665,5 +897,5 @@ void init();
 
 // 屏蔽默认右键菜单（保持原生应用的观感）；输入框里仍可用
 document.addEventListener('contextmenu', (e) => {
-  if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+  if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) e.preventDefault();
 });

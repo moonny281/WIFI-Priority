@@ -2,6 +2,33 @@ import { invoke } from '@tauri-apps/api/core';
 
 // ---------- 与 Rust 端对应的类型 ----------
 // Settings 的字段名与 WPF 版的 settings.json 完全一致（PascalCase）
+export interface CampusAuthConfig {
+  Enabled: boolean;
+  Ssid: string;
+  Mode: 'WebView' | 'Http';
+  PortalUrl: string;
+  Username: string;
+  Password: string;
+  Isp: string;
+  RetryIntervalSec: number;
+  UserSelector: string;
+  PassSelector: string;
+  SubmitSelector: string;
+  HttpUrl: string;
+  HttpMethod: 'POST' | 'GET';
+  HttpContentType: string;
+  HttpHeaders: string;
+  HttpBody: string;
+  HttpSuccessKeyword: string;
+}
+
+export interface CampusAuthStatus {
+  state: 'idle' | 'authenticating' | 'capturing' | 'ok' | 'failed';
+  message: string;
+  lastAt: number;
+  retryCount: number;
+}
+
 export interface Settings {
   Priorities: string[];
   ScanIntervalSec: number;
@@ -22,7 +49,7 @@ export interface Settings {
   WanIntervalSec: number;
   WanTimeoutMs: number;
   IpWaitMs: number;
-  UnusableBackoffSec: number;
+  UnusableBackoffSec?: number;
   DiscGraceMs: number;
   Notify: boolean;
   BandPolicy: 'Off' | 'Same' | 'Global';
@@ -38,6 +65,7 @@ export interface Settings {
   OverlayX: number;
   OverlayY: number;
   OverlayLayer: 'Top' | 'Desktop';
+  CampusAuth: CampusAuthConfig;
 }
 
 export interface Bss {
@@ -128,7 +156,12 @@ export const api = {
   resetTraffic: (ssid?: string) => invoke<void>('reset_traffic', { ssid: ssid ?? null }),
   getInfo: () => invoke<Info>('get_info'),
   getSettings: () => invoke<Settings>('get_settings'),
-  updateSettings: (patch: Partial<Settings>) => invoke<Settings>('update_settings', { patch }),
+  updateSettings: (patch: Partial<Settings> | { CampusAuth: Partial<CampusAuthConfig> }) =>
+    invoke<Settings>('update_settings', { patch }),
+  getCampusAuthStatus: () => invoke<CampusAuthStatus>('get_campus_auth_status'),
+  campusAuthTest: () => invoke<void>('campus_auth_test'),
+  campusAuthCapture: (url?: string) => invoke<void>('campus_auth_capture', { url: url ?? null }),
+  campusAuthOpenPortal: () => invoke<void>('campus_auth_open_portal'),
   getStatus: () => invoke<Status | null>('get_status'),
   getLogs: () => invoke<string[]>('get_logs'),
   clearLogs: () => invoke<void>('clear_logs'),

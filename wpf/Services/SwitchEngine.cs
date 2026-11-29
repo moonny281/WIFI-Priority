@@ -43,6 +43,8 @@ namespace WifiPriority.Services
         long _scanAsapAt;            // 断线类通知到来后，“最早可以立即扫描”的时间（0 = 无）
         /// <summary>实时流量与用量统计（硬件计数器）。</summary>
         public TrafficService Traffic { get; } = new TrafficService();
+        /// <summary>校园网自动认证服务。</summary>
+        public CampusAuthService CampusAuth { get; }
         /// <summary>界面是否有人在看流量（悬浮框显示流量 / 主窗口可见）：有人看才 1 秒采样并推送。</summary>
         public Func<bool> IsWatching;
         volatile bool _urgentScan;   // 链路监视判死当前网络后置位：下一轮无视扫描间隔立即扫描
@@ -60,7 +62,7 @@ namespace WifiPriority.Services
 
         readonly BssFreshness _fresh;   // 识别缓存里已经消失的接入点
 
-        public SwitchEngine(AppSettings s) { _s = s; _fresh = new BssFreshness(Now); }
+        public SwitchEngine(AppSettings s) { _s = s; _fresh = new BssFreshness(Now); CampusAuth = new CampusAuthService(_s); }
 
         public void Start()
         {
@@ -91,7 +93,11 @@ namespace WifiPriority.Services
                 },
                 ReportHealthy = ssid => _dec.ClearNoInternet(ssid),
                 ClearBackoff = ssid => _dec.ClearUnusable(ssid),
+                OnCampusNoInternet = (ssid, ifIdx, reason) => CampusAuth.TriggerAuto(ssid, ifIdx, reason),
+                OnLeftCampus = () => CampusAuth.Cancel(),
             };
+            CampusAuth.GetCurrentLink = () => _curLink;
+            CampusAuth.Log += m => Log?.Invoke(m);
 
             Traffic.GetCurrent = () => _curLink;
             Traffic.IsWatching = () => IsWatching?.Invoke() ?? false;
@@ -106,6 +112,7 @@ namespace WifiPriority.Services
 
         public void Stop()
         {
+            try { CampusAuth.Cancel(); } catch { }
             try { _cts?.Cancel(); } catch { }
             try { Traffic.Save(); } catch { }
             try { _wlan.Dispose(); } catch { }
@@ -287,7 +294,8 @@ namespace WifiPriority.Services
                 try { await Task.Delay(3000, ct); } catch (OperationCanceledException) { break; }
                 string cur = _curSsid;
                 // 原生模式下由 LinkMonitor 负责（硬件读数 + 绑定网卡的探测），这里只在 netsh 兼容模式下工作
-                if (_native || !_s.InternetCheck || cur == null) { fail = 0; last = null; continue; }
+                bool isCampus = cur != null && _s.CampusAuth != null && _s.CampusAuth.MatchesSsid(cur);
+                if (_native || (!_s.InternetCheck && !isCampus) || cur == null) { fail = 0; last = null; continue; }
 
                 // 刚连上（DHCP 还没完成、路由还没通）的 12 秒内不检测，避免把正在握手的热点误判成“无法上网”
                 if (cur != last) { last = cur; since = Now; fail = 0; continue; }
@@ -302,6 +310,7 @@ namespace WifiPriority.Services
                 else if (++fail >= 3)       // 连续 3 次（约 9 秒）都不通才回退
                 {
                     fail = 0;
+                    if (isCampus) { CampusAuth.TriggerAuto(cur, 0, "检测到校园网需要认证"); continue; }
                     if (!_dec.IsNoInternet(cur))
                     {
                         _dec.ReportNoInternet(cur);
