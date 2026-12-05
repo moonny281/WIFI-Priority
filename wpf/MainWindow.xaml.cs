@@ -10,6 +10,8 @@ using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using WifiPriority.Models;
 using WifiPriority.Services;
 
@@ -26,6 +28,9 @@ namespace WifiPriority
         EngineStatus _last;
         Point _dragStart;
         PriorityItem _dragItem;
+        string _activePage = "Overview";
+        bool _priDirty, _nearDirty, _campusDirty;
+        readonly DispatcherTimer _sliderSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
 
         public MainWindow()
         {
@@ -39,6 +44,7 @@ namespace WifiPriority
 
             _trafTimer.Tick += (a, b) => { if (PageTraffic.Visibility == Visibility.Visible) RefreshTrafficPage(); };
             _trafTimer.Start();
+            _sliderSaveTimer.Tick += (a, b) => { _sliderSaveTimer.Stop(); App.SaveSettings(); };
             IsVisibleChanged += (a, b) => App.MainVisible = IsVisible;   // 引擎线程不能直接读 IsVisible，用静态标志
             PriorityList.ItemsSource = _pri;
             NearbyList.ItemsSource = _near;
@@ -75,32 +81,72 @@ namespace WifiPriority
             {
                 if (!App.Exiting) { e.Cancel = true; Hide(); }   // 关闭窗口 = 最小化到托盘
             };
-            Activated += (a, b) => { LoadSettingsToUi(); RefreshPauseUi(); };
+            // 窗口重新激活时仅刷新暂停状态，避免覆盖用户正在输入的文本框
+            Activated += (a, b) => { RefreshPauseUi(); };
             Loaded += async (a, b) =>
             {
-                bool en = await Task.Run(() => AutoStart.IsEnabled());
-                _loading = true;
-                AutoStartSwitch.IsChecked = en;
-                _loading = false;
+                try
+                {
+                    bool en = await Task.Run(() => AutoStart.IsEnabled());
+                    _loading = true;
+                    AutoStartSwitch.IsChecked = en;
+                    _loading = false;
+                }
+                catch { }
             };
 
             _ready = true;
         }
 
-        // ================= 导航 =================
+        // ================= 导航（平滑切页 + 按需刷新） =================
+        void AnimatePageIn(UIElement page)
+        {
+            if (page == null) return;
+            try
+            {
+                var anim = new DoubleAnimation(0.25, 1.0, TimeSpan.FromMilliseconds(120))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                Timeline.SetDesiredFrameRate(anim, 60);
+                page.BeginAnimation(UIElement.OpacityProperty, anim);
+            }
+            catch { page.Opacity = 1.0; }
+        }
+
         void Nav_Checked(object sender, RoutedEventArgs e)
         {
             if (!_ready) return;
-            string tag = (string)((RadioButton)sender).Tag;
-            PageOverview.Visibility = tag == "Overview" ? Visibility.Visible : Visibility.Collapsed;
-            PagePriority.Visibility = tag == "Priority" ? Visibility.Visible : Visibility.Collapsed;
-            PageNearby.Visibility = tag == "Nearby" ? Visibility.Visible : Visibility.Collapsed;
-            PageOverlay.Visibility = tag == "Overlay" ? Visibility.Visible : Visibility.Collapsed;
-            PageSettings.Visibility = tag == "Settings" ? Visibility.Visible : Visibility.Collapsed;
-            PageLog.Visibility = tag == "Log" ? Visibility.Visible : Visibility.Collapsed;
-            PageTraffic.Visibility = tag == "Traffic" ? Visibility.Visible : Visibility.Collapsed;
-            PageCampus.Visibility = tag == "Campus" ? Visibility.Visible : Visibility.Collapsed;
-            if (tag == "Traffic") RefreshTrafficPage();
+            try
+            {
+                string tag = (string)((RadioButton)sender).Tag;
+                _activePage = tag;
+                PageOverview.Visibility = tag == "Overview" ? Visibility.Visible : Visibility.Collapsed;
+                PagePriority.Visibility = tag == "Priority" ? Visibility.Visible : Visibility.Collapsed;
+                PageNearby.Visibility = tag == "Nearby" ? Visibility.Visible : Visibility.Collapsed;
+                PageOverlay.Visibility = tag == "Overlay" ? Visibility.Visible : Visibility.Collapsed;
+                PageSettings.Visibility = tag == "Settings" ? Visibility.Visible : Visibility.Collapsed;
+                PageLog.Visibility = tag == "Log" ? Visibility.Visible : Visibility.Collapsed;
+                PageTraffic.Visibility = tag == "Traffic" ? Visibility.Visible : Visibility.Collapsed;
+                PageCampus.Visibility = tag == "Campus" ? Visibility.Visible : Visibility.Collapsed;
+
+                UIElement target = tag == "Overview" ? (UIElement)PageOverview
+                    : tag == "Priority" ? PagePriority
+                    : tag == "Nearby" ? PageNearby
+                    : tag == "Overlay" ? PageOverlay
+                    : tag == "Settings" ? PageSettings
+                    : tag == "Log" ? PageLog
+                    : tag == "Traffic" ? PageTraffic
+                    : PageCampus;
+                AnimatePageIn(target);
+
+                if (tag == "Traffic") RefreshTrafficPage();
+                else if (tag == "Priority" && _priDirty && _last != null) { SyncPriorityFromStatus(_last); _priDirty = false; }
+                else if (tag == "Nearby" && _nearDirty && _last != null) { SyncNearbyFromStatus(_last); _nearDirty = false; }
+                else if (tag == "Campus" && _campusDirty && _last != null) { RefreshCampusSsidPicker(_last); _campusDirty = false; }
+                else if (tag == "Log" && _logs.Count > 0) LogList.ScrollIntoView(_logs[_logs.Count - 1]);
+            }
+            catch { }
         }
 
         // ================= 流量页 =================
@@ -166,26 +212,44 @@ namespace WifiPriority
 
         void ExitApp_Click(object sender, RoutedEventArgs e) => App.ExitApp();
 
-        // ================= 引擎状态刷新 =================
+        // ================= 引擎状态刷新（按当前页惰性更新，消除隐藏页无效重绘） =================
         void OnStatus(EngineStatus st)
         {
-            _last = st;
+            if (st == null) return;
+            try
+            {
+                _last = st;
 
-            // 概览
-            CurSsid.Text = st.LocationDenied ? "需要开启位置服务" : st.Connected ? st.Ssid : "未连接";
-            CurBars.Value = st.Connected && !st.LocationDenied ? st.Signal : 0;
-            CurDetail.Text = st.LocationDenied
-                ? "Windows 需要你授权“位置服务”才允许程序读取周围的 WiFi。"
-                : st.Connected ? $"信号强度 {st.Signal}%" + (st.CurBand > 0 ? $" · {Wifi.BandName(st.CurBand)} 频段" : "")
-                : (st.Message ?? "当前没有连接到任何 WiFi");
-            LocationBtn.Visibility = st.LocationDenied ? Visibility.Visible : Visibility.Collapsed;
-            LastSwitchText.Text = App.LastSwitchText;
-            RefreshPauseUi();
+                // 概览（轻量文本更新）
+                CurSsid.Text = st.LocationDenied ? "需要开启位置服务" : st.Connected ? st.Ssid : "未连接";
+                CurBars.Value = st.Connected && !st.LocationDenied ? st.Signal : 0;
+                CurDetail.Text = st.LocationDenied
+                    ? "Windows 需要你授权“位置服务”才允许程序读取周围的 WiFi。"
+                    : st.Connected ? $"信号强度 {st.Signal}%" + (st.CurBand > 0 ? $" · {Wifi.BandName(st.CurBand)} 频段" : "")
+                    : (st.Message ?? "当前没有连接到任何 WiFi");
+                LocationBtn.Visibility = st.LocationDenied ? Visibility.Visible : Visibility.Collapsed;
+                LastSwitchText.Text = App.LastSwitchText;
+                RefreshPauseUi();
 
-            // 优先级列表状态
+                if (_activePage == "Priority") { SyncPriorityFromStatus(st); _priDirty = false; }
+                else _priDirty = true;
+
+                if (_activePage == "Nearby") { SyncNearbyFromStatus(st); _nearDirty = false; }
+                else _nearDirty = true;
+
+                if (_activePage == "Campus") { RefreshCampusSsidPicker(st); _campusDirty = false; }
+                else _campusDirty = true;
+            }
+            catch { }
+        }
+
+        void SyncPriorityFromStatus(EngineStatus st)
+        {
+            var nearMap = new System.Collections.Generic.Dictionary<string, NearbyNetwork>(st.Nearby.Count);
+            foreach (var n in st.Nearby) nearMap[n.Ssid] = n;
             foreach (var it in _pri)
             {
-                var n = st.Nearby.FirstOrDefault(x => x.Ssid == it.Ssid);
+                nearMap.TryGetValue(it.Ssid, out var n);
                 it.Signal = n != null ? n.Signal : 0;
                 bool isCur = st.Connected && it.Ssid == st.Ssid;
                 string s = isCur ? "当前连接" + (st.CurBand > 0 ? " · " + Wifi.BandName(st.CurBand) : "")
@@ -194,15 +258,24 @@ namespace WifiPriority
                 if (!isCur && !st.Profiles.Contains(it.Ssid)) s += " · 未保存配置";
                 it.Status = s;
             }
+        }
 
-            // 附近网络（原地更新，避免列表跳动）
+        void SyncNearbyFromStatus(EngineStatus st)
+        {
+            var priSet = new System.Collections.Generic.HashSet<string>(S.Priorities);
+            var nearBySsid = new System.Collections.Generic.Dictionary<string, NearbyItem>(_near.Count);
+            foreach (var x in _near) nearBySsid[x.Ssid] = x;
+
             var seen = new System.Collections.Generic.HashSet<string>();
             foreach (var n in st.Nearby)
             {
                 seen.Add(n.Ssid);
-                var it = _near.FirstOrDefault(x => x.Ssid == n.Ssid);
-                if (it == null) { it = new NearbyItem { Ssid = n.Ssid }; _near.Add(it); }
-                bool inList = S.Priorities.Contains(n.Ssid);
+                if (!nearBySsid.TryGetValue(n.Ssid, out var it))
+                {
+                    it = new NearbyItem { Ssid = n.Ssid };
+                    _near.Add(it);
+                }
+                bool inList = priSet.Contains(n.Ssid);
                 it.Signal = n.Signal;
                 it.Bands = n.Bands;
                 it.SavedText = st.Connected && n.Ssid == st.Ssid ? "已连接" : st.Profiles.Contains(n.Ssid) ? "已保存" : "未保存";
@@ -212,7 +285,6 @@ namespace WifiPriority
             for (int i = _near.Count - 1; i >= 0; i--)
                 if (!seen.Contains(_near[i].Ssid)) _near.RemoveAt(i);
             NearbyCount.Text = $"共发现 {_near.Count} 个网络（实时刷新）";
-            RefreshCampusSsidPicker(st);
         }
 
         void RefreshPauseUi()
@@ -418,8 +490,10 @@ namespace WifiPriority
             S.OverlayScale = Math.Round(OvScale.Value, 2);
             OvOpacityText.Text = $"{S.OverlayOpacity * 100:0}%";
             OvScaleText.Text = $"{S.OverlayScale * 100:0}%";
-            App.SaveSettings();
             App.Overlay.ApplySettings();
+            // 拖动滑块时防抖落盘（180 ms），避免每像素写盘导致拖动卡顿
+            _sliderSaveTimer.Stop();
+            _sliderSaveTimer.Start();
         }
 
         void Anchor_Click(object sender, RoutedEventArgs e)
@@ -607,8 +681,29 @@ namespace WifiPriority
                 : st.State == "capturing" ? "抓取中"
                 : st.State == "ok" ? "已就绪"
                 : st.State == "failed" ? "重试中" : "待机";
+            CaPillText.Text = tag;
+            if (st.State == "ok")
+            {
+                CaPillBorder.Background = new SolidColorBrush(Color.FromArgb(40, 18, 183, 106));
+                CaPillText.SetResourceReference(TextBlock.ForegroundProperty, "Good");
+            }
+            else if (st.State == "authenticating" || st.State == "capturing")
+            {
+                CaPillBorder.Background = new SolidColorBrush(Color.FromArgb(40, 10, 108, 255));
+                CaPillText.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+            }
+            else if (st.State == "failed")
+            {
+                CaPillBorder.Background = new SolidColorBrush(Color.FromArgb(40, 240, 68, 56));
+                CaPillText.SetResourceReference(TextBlock.ForegroundProperty, "Bad");
+            }
+            else
+            {
+                CaPillBorder.SetResourceReference(Border.BackgroundProperty, "ControlBg");
+                CaPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+            }
             string ts = st.LastAt > 0 ? $"（{FmtTime(st.LastAt)}）" : "";
-            CaStatusText.Text = $"[{tag}] {st.Message}{ts}";
+            CaStatusText.Text = $"{st.Message}{ts}";
         }
 
         void UpdateCampusModeHint()

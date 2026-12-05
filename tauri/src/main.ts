@@ -24,6 +24,10 @@ const TEMPLATE = `
   </aside>
 
   <main class="pages">
+    <div class="err-bar hidden" id="err-bar">
+      <span id="err-msg">部分数据加载失败，请重试</span>
+      <button id="btn-retry-init">重试加载</button>
+    </div>
     <!-- 概览 -->
     <section class="page active" id="page-overview">
       <h1>概览</h1>
@@ -278,17 +282,33 @@ const TEMPLATE = `
       <div class="card log" id="log-box"></div>
     </section>
   </main>
-</div>`;
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>`;
 
 // ====================== 状态 ======================
 const $ = <T extends HTMLElement>(sel: string): T => document.querySelector(sel) as T;
 
-let settings: Settings;
-let info: Info;
+let settings: Settings | null = null;
+let info: Info | null = null;
 let status: Status | null = null;
 let lastSwitch = '尚无切换记录';
 let campusStatus: CampusAuthStatus = { state: 'idle', message: '尚未触发认证', lastAt: 0, retryCount: 0 };
 let dragging = false;
+let activePage = 'overview';
+let lastTrafficHtml = '';
+let toastTimer: number | null = null;
+
+function showToast(msg: string): void {
+  const el = $('#toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    el.classList.remove('show');
+    toastTimer = null;
+  }, 1800);
+}
 
 // ====================== 列表的“原地更新” ======================
 // 不用整块重绘：重绘会让正在按下的按钮失效（点击丢失）、拖拽被打断。
@@ -357,6 +377,7 @@ function renderOverview(): void {
   const html = `<span class="bars xl lv${st.connected && !st.locationDenied ? level(st.signal) : 0}"><i></i><i></i><i></i><i></i></span>`;
   if (bars.innerHTML !== html) bars.innerHTML = html;
 
+  if (!settings) return;
   const scan = settings.ScanIntervalSec <= 0 ? '连续扫描' : `每 ${settings.ScanIntervalSec} 秒扫描一次`;
   const mode = st.native ? '原生 WLAN 事件驱动' : 'netsh 兼容模式（较慢）';
   let text: string;
@@ -388,7 +409,7 @@ function priorityStatus(ssid: string): { text: string; signal: number } {
 }
 
 function renderPriority(): void {
-  if (dragging) return;
+  if (dragging || !settings) return;
   const list = $('#pri-list');
   syncList(
     list,
@@ -416,6 +437,7 @@ function renderPriority(): void {
 }
 
 function renderNearby(): void {
+  if (!settings) return;
   const list = $('#near-list');
   const items: Nearby[] = status ? status.nearby : [];
   syncList(
@@ -447,6 +469,7 @@ function renderNearby(): void {
 }
 
 function bandHint(): string {
+  if (!settings) return '';
   const pref = settings.PreferBand === '2.4G' ? '2.4G' : '5G（含 6G）';
   const other = settings.PreferBand === '2.4G' ? '其它频段' : '2.4G ';
   if (settings.BandPolicy === 'Off') return '不区分频段：只按优先级列表顺序，同名的双频网络由 Windows 自己选频段。';
@@ -477,7 +500,7 @@ function renderCampusAuthStatus(): void {
 
 function refreshCampusSsidPicker(): void {
   const sel = $<HTMLSelectElement>('#ca-ssid-pick');
-  if (!sel) return;
+  if (!sel || !settings) return;
   const set = new Set<string>();
   if (status?.connected && status.ssid) set.add(status.ssid);
   settings.Priorities.forEach((s) => set.add(s));
@@ -489,7 +512,7 @@ function refreshCampusSsidPicker(): void {
 }
 
 function syncCampusUi(): void {
-  const c = settings.CampusAuth;
+  const c = settings?.CampusAuth;
   if (!c) return;
   document.querySelectorAll<HTMLElement>('[data-campus]').forEach((el) => {
     const key = el.dataset.campus as keyof CampusAuthConfig;
@@ -519,14 +542,19 @@ function syncCampusUi(): void {
 }
 
 async function patchCampus(p: Partial<CampusAuthConfig>): Promise<void> {
-  settings = await api.updateSettings({ CampusAuth: p });
-  syncSettingsUi();
-  campusStatus = await api.getCampusAuthStatus();
-  renderCampusAuthStatus();
-  renderAll();
+  try {
+    settings = await api.updateSettings({ CampusAuth: p });
+    syncSettingsUi();
+    campusStatus = await api.getCampusAuthStatus();
+    renderCampusAuthStatus();
+    renderActivePage();
+  } catch (err) {
+    showToast('保存校园网配置失败：' + String(err));
+  }
 }
 
 function syncSettingsUi(): void {
+  if (!settings) return;
   document.querySelectorAll<HTMLElement>('[data-setting]').forEach((el) => {
     const key = el.dataset.setting as keyof Settings;
     const val = settings[key];
@@ -548,13 +576,23 @@ function syncSettingsUi(): void {
   applyTheme(settings.Theme);
 }
 
-let renderTimer: number | null = null;
+let rafId: number | null = null;
 function scheduleRender(): void {
-  if (renderTimer !== null) return;
-  renderTimer = window.setTimeout(() => {
-    renderTimer = null;
-    renderAll();
-  }, 120);
+  if (rafId !== null) return;
+  rafId = window.requestAnimationFrame(() => {
+    rafId = null;
+    renderActivePage();
+  });
+}
+
+function renderActivePage(): void {
+  if (activePage === 'overview') renderOverview();
+  else if (activePage === 'priority') renderPriority();
+  else if (activePage === 'nearby') renderNearby();
+  else if (activePage === 'campus') {
+    refreshCampusSsidPicker();
+    renderCampusAuthStatus();
+  }
 }
 
 function renderAll(): void {
@@ -562,29 +600,65 @@ function renderAll(): void {
   renderPriority();
   renderNearby();
   refreshCampusSsidPicker();
+  renderCampusAuthStatus();
 }
 
 async function patch(p: Partial<Settings>): Promise<void> {
-  settings = await api.updateSettings(p);
-  syncSettingsUi();
-  renderAll();
+  try {
+    settings = await api.updateSettings(p);
+    syncSettingsUi();
+    renderActivePage();
+  } catch (err) {
+    showToast('保存设置失败：' + String(err));
+  }
 }
 
 // ====================== 事件 ======================
 function wire(): void {
-  // 导航
+  // 导航（切换页面时按需立即渲染，避免隐藏页无效重绘）
   document.querySelectorAll<HTMLButtonElement>('.nav-item').forEach((b) =>
     b.addEventListener('click', () => {
+      const target = b.dataset.page ?? 'overview';
+      if (target === activePage) return;
+      activePage = target;
       document.querySelectorAll('.nav-item').forEach((x) => x.classList.toggle('active', x === b));
-      document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${b.dataset.page}`));
+      document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${target}`));
+      renderActivePage();
+      if (target === 'traffic') void refreshTrafficPage();
+      if (target === 'log') {
+        window.requestAnimationFrame(() => {
+          const box = $('#log-box');
+          if (box) box.scrollTop = box.scrollHeight;
+        });
+      }
     }),
   );
   $('#btn-exit').addEventListener('click', () => void api.exitApp());
+  $('#btn-retry-init').addEventListener('click', () => void loadCoreState());
 
   // 概览
   $('#btn-location').addEventListener('click', () => void api.openLocationSettings());
-  $('#btn-scan').addEventListener('click', () => void api.scanNow());
-  $('#btn-pause').addEventListener('click', () => void api.setPaused(!(status?.paused ?? false)));
+  $('#btn-scan').addEventListener('click', async () => {
+    const btn = $<HTMLButtonElement>('#btn-scan');
+    btn.disabled = true;
+    try {
+      await api.scanNow();
+      showToast('已触发立即扫描');
+    } catch (err) {
+      showToast('扫描失败：' + String(err));
+    } finally {
+      window.setTimeout(() => { btn.disabled = false; }, 300);
+    }
+  });
+  $('#btn-pause').addEventListener('click', async () => {
+    try {
+      const next = !(status?.paused ?? false);
+      await api.setPaused(next);
+      showToast(next ? '已暂停自动切换' : '已恢复自动切换');
+    } catch (err) {
+      showToast('操作失败：' + String(err));
+    }
+  });
 
   // 带 data-setting 的通用控件
   document.addEventListener('change', (e) => {
@@ -640,6 +714,7 @@ function wire(): void {
     const ssid = $<HTMLInputElement>('#new-ssid').value.trim();
     const pwd = $<HTMLInputElement>('#new-pwd').value;
     if (!ssid) return hint('请先输入网络名称。');
+    if (!settings) return;
     if (settings.Priorities.includes(ssid)) return hint('该网络已在列表中。');
     if (pwd) {
       hint('正在保存网络配置…');
@@ -661,6 +736,7 @@ function wire(): void {
     const row = (e.target as HTMLElement).closest<HTMLElement>('.row');
     if (!btn || !row) return;
     const ssid = row.dataset.key ?? '';
+    if (!settings) return;
     const arr = [...settings.Priorities];
     const i = arr.indexOf(ssid);
     if (i < 0) return;
@@ -690,6 +766,7 @@ function wire(): void {
   });
   pri.addEventListener('drop', (e) => {
     e.preventDefault();
+    if (!settings) return;
     const target = (e.target as HTMLElement).closest<HTMLElement>('.row');
     const arr = [...settings.Priorities];
     const from = arr.indexOf(dragKey);
@@ -711,8 +788,10 @@ function wire(): void {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-act="join"]');
     const ssid = btn?.dataset.ssid;
     if (!ssid || btn?.disabled) return;
+    if (!settings) return;
     if (hasProfile(ssid)) {
       void patch({ Priorities: [...settings.Priorities, ssid] });
+      showToast(`已将 ${ssid} 加入优先级`);
     } else {
       // 没有保存过密码：跳到“优先级”页，让用户输入密码
       document.querySelector<HTMLButtonElement>('.nav-item[data-page="priority"]')?.click();
@@ -763,8 +842,22 @@ function wire(): void {
       renderCampusAuthStatus();
     }
   });
-  $('#btn-ca-test').addEventListener('click', () => void api.campusAuthTest(false));
-  $('#btn-ca-test-vis').addEventListener('click', () => void api.campusAuthTest(true));
+  $('#btn-ca-test').addEventListener('click', async () => {
+    try {
+      await api.campusAuthTest(false);
+      showToast('已发起极速认证测试');
+    } catch (err) {
+      showToast('测试认证失败：' + String(err));
+    }
+  });
+  $('#btn-ca-test-vis').addEventListener('click', async () => {
+    try {
+      await api.campusAuthTest(true);
+      showToast('已打开可视化测试窗口');
+    } catch (err) {
+      showToast('打开测试窗口失败：' + String(err));
+    }
+  });
   $('#btn-ca-portal').addEventListener('click', async () => {
     try {
       await api.campusAuthOpenPortal();
@@ -783,25 +876,44 @@ function wire(): void {
 
 function addLog(line: string): void {
   const box = $('#log-box');
+  if (!box) return;
+  const nearBottom = activePage === 'log' && (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
   const d = document.createElement('div');
   d.textContent = line;
   box.appendChild(d);
   while (box.children.length > 500) box.firstElementChild?.remove();
-  box.scrollTop = box.scrollHeight;
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+function loadLogsBatch(lines: string[]): void {
+  const box = $('#log-box');
+  if (!box) return;
+  const frag = document.createDocumentFragment();
+  const slice = lines.length > 500 ? lines.slice(-500) : lines;
+  for (const line of slice) {
+    const d = document.createElement('div');
+    d.textContent = line;
+    frag.appendChild(d);
+  }
+  box.innerHTML = '';
+  box.appendChild(frag);
+  if (activePage === 'log') box.scrollTop = box.scrollHeight;
 }
 
 // ====================== 流量页 ======================
 function renderTrafficNow(t: Traffic | null): void {
   const box = $('#traf-now');
-  if (!t || !t.connected) {
-    box.innerHTML = '<div class="sub">当前未连接 WiFi</div>';
-    return;
+  if (!box) return;
+  const html = !t || !t.connected
+    ? '<div class="sub">当前未连接 WiFi</div>'
+    : `<div class="sub">当前连接</div><div class="big">${escapeHtml(t.ssid)}</div>` +
+      `<div class="sub mt8">实时 ↓ ${fmtRate(t.rxBps)}　↑ ${fmtRate(t.txBps)}</div>` +
+      `<div class="sub">本次连接 ${fmtBytes(t.sessRx + t.sessTx)}（↓ ${fmtBytes(t.sessRx)} ↑ ${fmtBytes(t.sessTx)}），已连接 ${fmtDuration(t.sessSecs)}</div>` +
+      `<div class="sub">该网络 今日 ${fmtBytes(t.todayRx + t.todayTx)} · 累计 ${fmtBytes(t.totalRx + t.totalTx)}</div>`;
+  if (html !== lastTrafficHtml) {
+    lastTrafficHtml = html;
+    box.innerHTML = html;
   }
-  box.innerHTML =
-    `<div class="sub">当前连接</div><div class="big">${escapeHtml(t.ssid)}</div>` +
-    `<div class="sub mt8">实时 ↓ ${fmtRate(t.rxBps)}　↑ ${fmtRate(t.txBps)}</div>` +
-    `<div class="sub">本次连接 ${fmtBytes(t.sessRx + t.sessTx)}（↓ ${fmtBytes(t.sessRx)} ↑ ${fmtBytes(t.sessTx)}），已连接 ${fmtDuration(t.sessSecs)}</div>` +
-    `<div class="sub">该网络 今日 ${fmtBytes(t.todayRx + t.todayTx)} · 累计 ${fmtBytes(t.totalRx + t.totalTx)}</div>`;
 }
 
 function fmtTime(unix: number): string {
@@ -840,59 +952,107 @@ async function refreshTrafficPage(): Promise<void> {
     : '<div class="sub">暂无连接记录。</div>';
 }
 
-// ====================== 启动 ======================
-async function init(): Promise<void> {
-  $('#app').innerHTML = TEMPLATE;
-  [settings, info, status] = await Promise.all([api.getSettings(), api.getInfo(), api.getStatus()]);
-  document.documentElement.classList.toggle('mica', info.mica);
-  lastSwitch = info.lastSwitch;
-  setText($('#version'), `v${info.version}`);
-  (await api.getLogs()).forEach(addLog);
-  $<HTMLInputElement>('#sw-autostart').checked = await api.autostartGet();
+// ====================== 启动（首屏零阻塞 + 容错恢复） ======================
+async function loadCoreState(): Promise<void> {
+  const errBar = $('#err-bar');
+  const [sRes, iRes, stRes, caRes] = await Promise.allSettled([
+    api.getSettings(),
+    api.getInfo(),
+    api.getStatus(),
+    api.getCampusAuthStatus(),
+  ]);
+  const failed: string[] = [];
+  if (sRes.status === 'fulfilled') settings = sRes.value;
+  else failed.push('设置');
+  if (iRes.status === 'fulfilled') {
+    info = iRes.value;
+    document.documentElement.classList.toggle('mica', info.mica);
+    lastSwitch = info.lastSwitch;
+    setText($('#version'), `v${info.version}`);
+  } else {
+    failed.push('版本信息');
+  }
+  if (stRes.status === 'fulfilled') status = stRes.value;
+  else failed.push('网络状态');
+  if (caRes.status === 'fulfilled') campusStatus = caRes.value;
 
-  wire();
+  if (failed.length > 0) {
+    setText($('#err-msg'), `初始化加载异常（${failed.join('、')}），请点右侧重试`);
+    errBar?.classList.remove('hidden');
+  } else {
+    errBar?.classList.add('hidden');
+  }
+
   syncSettingsUi();
   renderAll();
+}
 
-  await listen<Status>('status', (e) => {
-    status = e.payload;
-    scheduleRender();
-  });
-  await listen<Settings>('settings', (e) => {
-    settings = e.payload;
-    syncSettingsUi();
-    scheduleRender();
-  });
-  await listen<string>('log', (e) => addLog(e.payload));
-  await listen<CampusAuthStatus>('campus-auth-status', (e) => { campusStatus = e.payload; renderCampusAuthStatus(); });
-  // 流量页：实时卡片靠 "traffic" 事件；两张表在页面可见时每 2 秒刷新一次（不可见就不查，省资源）
-  renderTrafficNow(await api.getTraffic());
-  await listen<Traffic>('traffic', (e) => renderTrafficNow(e.payload));
+async function init(): Promise<void> {
+  // 立即挂载骨架并绑定交互事件，确保窗口打开瞬间即可响应点击
+  $('#app').innerHTML = TEMPLATE;
+  wire();
+
+  await loadCoreState();
+
+  // 非关键首屏数据异步并行加载，不阻塞首帧交互
+  void api.getLogs().then(loadLogsBatch).catch(() => {});
+  void api.autostartGet().then((en) => {
+    const sw = $<HTMLInputElement>('#sw-autostart');
+    if (sw) sw.checked = en;
+  }).catch(() => {});
+  void api.getTraffic().then(renderTrafficNow).catch(() => {});
+
+  // 并发订阅后端推送事件
+  await Promise.allSettled([
+    listen<Status>('status', (e) => {
+      status = e.payload;
+      scheduleRender();
+    }),
+    listen<Settings>('settings', (e) => {
+      settings = e.payload;
+      syncSettingsUi();
+      scheduleRender();
+    }),
+    listen<string>('log', (e) => addLog(e.payload)),
+    listen<CampusAuthStatus>('campus-auth-status', (e) => {
+      campusStatus = e.payload;
+      renderCampusAuthStatus();
+    }),
+    listen<Traffic>('traffic', (e) => {
+      if (activePage === 'traffic') renderTrafficNow(e.payload);
+    }),
+    listen<string>('switched', (e) => {
+      lastSwitch = e.payload;
+      if (activePage === 'overview') scheduleRender();
+    }),
+  ]);
+
   $('#btn-traffic-reset').addEventListener('click', async () => {
     if (confirm('清零全部网络的流量统计？（当前连接的“本次用量”不受影响）')) {
-      await api.resetTraffic();
-      void refreshTrafficPage();
+      try {
+        await api.resetTraffic();
+        await refreshTrafficPage();
+        showToast('已清零全部流量统计');
+      } catch (err) {
+        showToast('清零失败：' + String(err));
+      }
     }
   });
   $('#traf-nets').addEventListener('click', async (e) => {
     const b = (e.target as HTMLElement).closest('button[data-reset]') as HTMLElement | null;
     if (b) {
-      await api.resetTraffic(b.dataset.reset);
-      void refreshTrafficPage();
+      try {
+        await api.resetTraffic(b.dataset.reset);
+        await refreshTrafficPage();
+        showToast('已清零该网络统计');
+      } catch (err) {
+        showToast('清零失败：' + String(err));
+      }
     }
   });
   setInterval(() => {
-    if ($('#page-traffic').classList.contains('active')) void refreshTrafficPage();
+    if (activePage === 'traffic') void refreshTrafficPage().catch(() => {});
   }, 2000);
-  await listen<string>('switched', (e) => {
-    lastSwitch = e.payload;
-    scheduleRender();
-  });
-  // 日志页显示时滚到底部
-  new MutationObserver(() => {
-    const box = $('#log-box');
-    box.scrollTop = box.scrollHeight;
-  }).observe($('#page-log'), { attributes: true, attributeFilter: ['class'] });
 }
 
 void init();
