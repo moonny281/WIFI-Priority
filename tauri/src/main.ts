@@ -509,8 +509,8 @@ function syncCampusUi(): void {
   setText(
     $('#ca-mode-hint'),
     c.Mode === 'Http'
-      ? 'HTTP 直连：直接向抓到的认证接口发包，毫秒级完成、零 WebView 占用；请先点击上方“内置登录并抓取凭证”或在下方填写接口参数。'
-      : '自动填表（推荐）：后台拉起隐藏 WebView2 自动输入账号密码并提交，兼容前端 JS 加密和动态参数，完成后立刻销毁释放内存。',
+      ? '仅 HTTP 直连：直接向认证接口发包，毫秒级完成、零 WebView 占用；请先点击上方“内置登录并抓取凭证”或在下方填写接口参数。'
+      : '智能极速（推荐）：已抓取或自动学到认证接口时优先走毫秒级 HTTP 极速直连；若直连失效或首次登录则自动回退 WebView2 自动填表并自动学习接口。',
   );
   if (c.Mode === 'Http' && !c.HttpUrl) {
     const adv = $<HTMLDetailsElement>('#ca-adv');

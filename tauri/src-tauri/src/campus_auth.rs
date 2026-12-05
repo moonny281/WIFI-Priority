@@ -13,7 +13,7 @@ use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -35,7 +35,7 @@ pub enum AuthReq {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct CapturePayload {
-    kind: Option<String>, // "capture" | "set_url" | "log"
+    kind: Option<String>, // "capture" | "learn" | "submitted" | "set_url" | "log"
     log_msg: Option<String>,
     portal_url: Option<String>,
     username: Option<String>,
@@ -159,10 +159,22 @@ fn still_on_campus(sh: &Arc<Shared>, cfg: &CampusAuthConfig, manual: bool) -> bo
 }
 
 fn check_wan(if_index: u32) -> bool {
+    check_wan_fast(if_index, 900)
+}
+
+fn check_wan_fast(if_index: u32, timeout_ms: u64) -> bool {
     if if_index > 0 {
-        link::wan_ok(if_index, Duration::from_millis(1200))
+        link::wan_ok(if_index, Duration::from_millis(timeout_ms))
     } else {
         crate::netsh::has_internet()
+    }
+}
+
+fn format_elapsed(ms: u128) -> String {
+    if ms < 1000 {
+        format!("{} ms", ms)
+    } else {
+        format!("{:.2} 秒", ms as f64 / 1000.0)
     }
 }
 
@@ -176,13 +188,15 @@ fn run_auth(
     visible: bool,
 ) -> bool {
     let manual = retry_count == 0;
-    if cfg.mode == "Http" && !visible && cfg.http_url.trim().is_empty() {
+    let has_http = !cfg.http_url.trim().is_empty();
+    let http_only = cfg.mode == "Http" && !visible;
+    if http_only && !has_http {
         let msg = "HTTP 直连模式未填写认证接口 URL，请先配置或使用“内置登录并抓取凭证”".to_string();
         set_status(app, sh, "failed", msg.clone(), retry_count);
         push_log(app, sh, &format!("校园网认证：{}", msg));
         return false;
     }
-    if (cfg.mode != "Http" || visible) && (cfg.username.is_empty() || cfg.password.is_empty()) {
+    if (!http_only && !has_http) && (cfg.username.is_empty() || cfg.password.is_empty()) {
         let msg = "未填写校园网账号或密码".to_string();
         set_status(app, sh, "failed", msg.clone(), retry_count);
         push_log(app, sh, &format!("校园网认证：{}", msg));
@@ -191,7 +205,14 @@ fn run_auth(
 
     sh.campus_auth_busy.store(true, Ordering::Relaxed);
     let t0 = Instant::now();
-    let mode_label = if cfg.mode == "Http" && !visible { "HTTP 直连" } else if visible { "可视化自动填表" } else { "自动填表" };
+    let try_http_first = !visible && has_http;
+    let mode_label = if try_http_first {
+        "HTTP 极速直连"
+    } else if visible {
+        "可视化自动填表"
+    } else {
+        "自动填表"
+    };
     let start_msg = if retry_count > 1 {
         format!("正在进行校园网认证（{}，第 {} 次重试）…", mode_label, retry_count)
     } else {
@@ -200,8 +221,19 @@ fn run_auth(
     set_status(app, sh, "authenticating", start_msg.clone(), retry_count);
     push_log(app, sh, &format!("校园网认证：{}", start_msg));
 
-    let res = if cfg.mode == "Http" && !visible {
-        run_http_auth(cfg, if_index)
+    let res = if try_http_first {
+        match run_http_auth(cfg, if_index) {
+            Ok(detail) => Ok(detail),
+            Err(http_err) if !http_only && !cfg.username.is_empty() && !cfg.password.is_empty() => {
+                push_log(
+                    app,
+                    sh,
+                    &format!("校园网认证：HTTP 极速直连未通过（{}），自动回退至 WebView2 自动填表…", http_err),
+                );
+                run_webview_auth(app, sh, cfg, if_index, manual, false)
+            }
+            Err(http_err) => Err(http_err),
+        }
     } else {
         run_webview_auth(app, sh, cfg, if_index, manual, visible)
     };
@@ -211,7 +243,7 @@ fn run_auth(
     match res {
         Ok(detail) => {
             let ms = t0.elapsed().as_millis();
-            let msg = format!("认证成功（{}，用时 {:.1} 秒）", detail, ms as f64 / 1000.0);
+            let msg = format!("认证成功（{}，用时 {}）", detail, format_elapsed(ms));
             set_status(app, sh, "ok", msg.clone(), 0);
             push_log(app, sh, &format!("校园网认证：{}", msg));
             true
@@ -292,14 +324,25 @@ fn run_webview_auth(
         return Err(format!("创建认证窗口失败：{}", e));
     }
 
-    // 轮询公网连通性 + 消费脚本诊断日志（最长 15 秒）
+    // 轮询公网连通性 + 消费脚本诊断日志 / 自动学习 HTTP 接口（最长 15 秒）
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut wan_ok = false;
-    let mut next_wan_check = Instant::now() + Duration::from_millis(1400);
+    let mut submitted = false;
+    let mut learned: Option<CapturePayload> = None;
+    let mut next_wan_check = Instant::now() + Duration::from_millis(600);
     while Instant::now() < deadline {
         if let Some(ref l) = listener {
             while let Some(p) = read_loopback_payload(l) {
-                handle_aux_payload(app, sh, &p);
+                match p.kind.as_deref() {
+                    Some("submitted") => {
+                        submitted = true;
+                        next_wan_check = Instant::now();
+                    }
+                    Some("learn") => {
+                        learned = Some(p);
+                    }
+                    _ => handle_aux_payload(app, sh, &p),
+                }
             }
         }
         if !still_on_campus(sh, cfg, manual) {
@@ -307,13 +350,13 @@ fn run_webview_auth(
             return Err("已切换到其他网络，取消本次认证".into());
         }
         if Instant::now() >= next_wan_check {
-            if check_wan(if_index) {
+            if check_wan_fast(if_index, 450) {
                 wan_ok = true;
                 break;
             }
-            next_wan_check = Instant::now() + Duration::from_millis(900);
+            next_wan_check = Instant::now() + Duration::from_millis(if submitted { 200 } else { 450 });
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(30));
     }
 
     if visible && !wan_ok {
@@ -328,10 +371,51 @@ fn run_webview_auth(
     });
 
     if wan_ok {
+        if let Some(ref lp) = learned {
+            apply_learned_http(app, sh, lp);
+        }
         Ok("公网已连通".into())
     } else {
         Err("已提交表单但公网仍未连通（请点“可视化测试认证”查看页面情况，或检查日志）".into())
     }
+}
+
+fn apply_learned_http(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) {
+    let Some(hurl) = p.http_url.as_deref().map(str::trim).filter(|x| x.starts_with("http")) else {
+        return;
+    };
+    let (ip, _) = current_if_index(sh).map(link::iface_ipv4_mac).unwrap_or_default();
+    let new_settings = {
+        let mut s = sh.settings.lock().unwrap();
+        let c = &mut s.campus_auth;
+        let user = c.username.clone();
+        let pass = c.password.clone();
+        c.http_url = parameterize(hurl, &user, &pass, &ip);
+        if let Some(m) = p.http_method.as_deref() {
+            c.http_method = if m.eq_ignore_ascii_case("GET") { "GET".into() } else { "POST".into() };
+        }
+        if let Some(ct) = p.http_content_type.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            c.http_content_type = ct.to_string();
+        }
+        if let Some(hd) = p.http_headers.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+            c.http_headers = hd.to_string();
+        }
+        if let Some(bd) = p.http_body.as_deref() {
+            c.http_body = parameterize(bd, &user, &pass, &ip);
+        }
+        c.sanitize();
+        s.clone()
+    };
+    crate::util::save_settings(&new_settings);
+    let _ = app.emit("settings", &new_settings);
+    push_log(
+        app,
+        sh,
+        &format!(
+            "校园网认证：已自动学习认证接口（{} {}），下次将自动启用毫秒级 HTTP 极速直连",
+            new_settings.campus_auth.http_method, new_settings.campus_auth.http_url
+        ),
+    );
 }
 
 fn handle_aux_payload(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) {
@@ -403,11 +487,14 @@ fn run_http_auth(cfg: &CampusAuthConfig, if_index: u32) -> Result<String, String
         return Ok(format!("HTTP {}，匹配关键字“{}”", status, kw));
     }
 
-    for _ in 0..4 {
-        if check_wan(if_index) {
+    // 0 ms 立即首检，随后快速退避（120 / 200 / 350 / 500 ms），缩短认证确认延迟
+    for delay_ms in [0u64, 120, 200, 350, 500] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if check_wan_fast(if_index, 450) {
             return Ok(format!("HTTP {}，公网已连通", status));
         }
-        std::thread::sleep(Duration::from_millis(800));
     }
 
     if !kw.is_empty() {
@@ -631,7 +718,7 @@ fn apply_captured(app: &AppHandle, sh: &Arc<Shared>, p: &CapturePayload) -> bool
             if let Some(bd) = p.http_body.as_deref() {
                 c.http_body = parameterize(bd, &user, &pass, &ip);
             }
-            summary_parts.push(format!("请求模板 {} {}", c.http_method, c.http_url));
+            summary_parts.push(format!("请求模板 {} {}（后续将自动启用毫秒级 HTTP 极速直连）", c.http_method, c.http_url));
             updated = true;
         }
         if c.ssid.is_empty() {
@@ -771,14 +858,107 @@ fn build_autofill_js(cfg: &CampusAuthConfig, port: u16) -> String {
     sSel: {s_sel}
   }};
 
-  function logPage(msg) {{
+  function postBack(obj) {{
     if (!PORT) return;
     try {{
-      const b = JSON.stringify({{ kind: 'log', logMsg: msg }});
+      const b = JSON.stringify(obj);
       if (navigator.sendBeacon) navigator.sendBeacon('http://127.0.0.1:' + PORT + '/capture', b);
-      else fetch('http://127.0.0.1:' + PORT + '/capture', {{ method: 'POST', mode: 'no-cors', body: b }}).catch(() => {{}});
+      else origFetch && origFetch('http://127.0.0.1:' + PORT + '/capture', {{ method: 'POST', mode: 'no-cors', body: b }}).catch(() => {{}});
     }} catch (e) {{}}
   }}
+  function logPage(msg) {{ postBack({{ kind: 'log', logMsg: msg }}); }}
+
+  function toAbs(u) {{
+    try {{ return new URL(u, location.href).href; }} catch (e) {{ return String(u || ''); }}
+  }}
+  function looksLikeAuth(url, body) {{
+    const s = (url + ' ' + body).toLowerCase();
+    if (PORT && s.includes('127.0.0.1:' + PORT)) return false;
+    if (CFG.user && s.includes(CFG.user.toLowerCase())) return true;
+    return /login|auth|portal|drcom|eportal|webauth|do_login|srun|chkstatus|connect/i.test(s);
+  }}
+  function emitLearn(url, method, ct, body) {{
+    if (!url || !url.startsWith('http')) return;
+    postBack({{
+      kind: 'learn',
+      httpUrl: url,
+      httpMethod: method || 'POST',
+      httpContentType: ct || 'application/x-www-form-urlencoded',
+      httpHeaders: location.href.startsWith('http') ? ('Referer: ' + location.href) : '',
+      httpBody: body || ''
+    }});
+  }}
+
+  // 自动学习认证接口：首次 WebView2 登录成功后，后续自动切换为毫秒级 HTTP 直连
+  const origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (origFetch) {{
+    window.fetch = function(input, init) {{
+      try {{
+        const url = toAbs(typeof input === 'string' ? input : (input && input.url) || '');
+        const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        let body = '';
+        if (init && init.body != null) {{
+          body = typeof init.body === 'string' ? init.body
+            : (init.body instanceof URLSearchParams ? init.body.toString() : '');
+        }}
+        if (looksLikeAuth(url, body)) {{
+          let ct = '';
+          if (init && init.headers) {{
+            const h = init.headers;
+            if (typeof h.get === 'function' && h.get('content-type')) ct = h.get('content-type');
+            else if (h['Content-Type'] || h['content-type']) ct = h['Content-Type'] || h['content-type'];
+          }}
+          emitLearn(url, method, ct, body);
+        }}
+      }} catch (e) {{}}
+      return origFetch.apply(this, arguments);
+    }};
+  }}
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  const origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function(m, u) {{
+    this.__wpM = (m || 'GET').toUpperCase();
+    this.__wpU = toAbs(u);
+    this.__wpCt = '';
+    return origOpen.apply(this, arguments);
+  }};
+  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {{
+    if (String(k).toLowerCase() === 'content-type') this.__wpCt = String(v);
+    return origSetHdr.apply(this, arguments);
+  }};
+  XMLHttpRequest.prototype.send = function(body) {{
+    try {{
+      const bStr = typeof body === 'string' ? body : (body instanceof URLSearchParams ? body.toString() : '');
+      if (looksLikeAuth(this.__wpU || '', bStr)) {{
+        emitLearn(this.__wpU || '', this.__wpM || 'POST', this.__wpCt, bStr);
+      }}
+    }} catch (e) {{}}
+    return origSend.apply(this, arguments);
+  }};
+  function learnForm(form) {{
+    try {{
+      const fd = new FormData(form);
+      const params = new URLSearchParams();
+      fd.forEach((v, k) => {{ if (typeof v === 'string') params.append(k, v); }});
+      emitLearn(toAbs(form.action || location.href), (form.method || 'POST').toUpperCase(), 'application/x-www-form-urlencoded', params.toString());
+    }} catch (e) {{}}
+  }}
+  document.addEventListener('submit', (e) => {{ if (e.target instanceof HTMLFormElement) learnForm(e.target); }}, true);
+  const origFormSubmit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function() {{
+    learnForm(this);
+    return origFormSubmit.apply(this, arguments);
+  }};
+  const origAppend = Node.prototype.appendChild;
+  Node.prototype.appendChild = function(node) {{
+    try {{
+      if (node && node.tagName === 'SCRIPT' && node.src && looksLikeAuth(node.src, '')) {{
+        emitLearn(toAbs(node.src), 'GET', '', '');
+      }}
+    }} catch (e) {{}}
+    return origAppend.apply(this, arguments);
+  }};
 
   function isNotHidden(el) {{
     if (!el) return false;
@@ -901,11 +1081,14 @@ fn build_autofill_js(cfg: &CampusAuthConfig, port: u16) -> String {
 
   let tries = 0;
   let submits = 0;
+  let obs = null;
   function attempt() {{
+    if (submits >= 2) return;
     tries++;
     const pEl = findPass();
     const uEl = findUser(pEl);
     if (uEl && pEl) {{
+      if (obs) {{ try {{ obs.disconnect(); }} catch (e) {{}} obs = null; }}
       submits++;
       setVal(uEl, CFG.user);
       setVal(pEl, CFG.pass);
@@ -922,20 +1105,28 @@ fn build_autofill_js(cfg: &CampusAuthConfig, port: u16) -> String {
             try {{ if (pEl.form.requestSubmit) pEl.form.requestSubmit(); else pEl.form.submit(); }} catch (e) {{}}
           }}
         }}
-      }}, 350);
-      // 若页面未跳转，3 秒后再兜底补点一次（部分校园网首次点击只初始化校验脚本）
-      if (submits < 2) setTimeout(attempt, 3200);
+        postBack({{ kind: 'submitted' }});
+      }}, 50);
+      // 若页面未跳转，1.8 秒后再兜底补点一次（部分校园网首次点击只初始化校验脚本）
+      if (submits < 2) setTimeout(attempt, 1800);
       return;
     }}
-    if (tries === 6) {{
+    if (tries === 8) {{
       const cnt = document.querySelectorAll('input').length;
       logPage('页面 ' + location.href + ' 暂未找到账号/密码框（当前共 ' + cnt + ' 个 input）');
     }}
-    if (tries < 18) setTimeout(attempt, 500);
+    if (tries < 30) setTimeout(attempt, 200);
   }}
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(attempt, 400));
-  else setTimeout(attempt, 400);
+  function startWatch() {{
+    attempt();
+    if (submits === 0 && typeof MutationObserver !== 'undefined') {{
+      obs = new MutationObserver(() => {{ if (submits === 0) attempt(); }});
+      obs.observe(document.documentElement || document, {{ childList: true, subtree: true }});
+    }}
+  }}
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startWatch);
+  else startWatch();
 }})();"#,
         port = port,
         user = js_str(&cfg.username),
@@ -1292,18 +1483,25 @@ fn winhttp_request(
         }
     }
 
+    // 复用进程级 WinHTTP Session，利用内置 HTTP Keep-Alive 连接池与 DNS 缓存实现毫秒级发包
+    static WINHTTP_SESSION: OnceLock<usize> = OnceLock::new();
     unsafe {
-        let agent = to_wide("WifiPriority/1.3");
-        let h_sess = WinHttpOpen(agent.as_ptr(), 1, std::ptr::null(), std::ptr::null(), 0);
+        let sess_addr = *WINHTTP_SESSION.get_or_init(|| {
+            let agent = to_wide("WifiPriority/1.3");
+            let h = WinHttpOpen(agent.as_ptr(), 1, std::ptr::null(), std::ptr::null(), 0);
+            if !h.is_null() {
+                WinHttpSetTimeouts(h, 1000, 1500, 1500, 2500);
+            }
+            h as usize
+        });
+        let h_sess = sess_addr as *mut std::ffi::c_void;
         if h_sess.is_null() {
             return Err("WinHttpOpen 失败".into());
         }
-        WinHttpSetTimeouts(h_sess, 3000, 4000, 4000, 6000);
 
         let w_host = to_wide(host);
         let h_conn = WinHttpConnect(h_sess, w_host.as_ptr(), port, 0);
         if h_conn.is_null() {
-            WinHttpCloseHandle(h_sess);
             return Err(format!("连接 {} 失败", host));
         }
 
@@ -1321,7 +1519,6 @@ fn winhttp_request(
         );
         if h_req.is_null() {
             WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
             return Err("WinHttpOpenRequest 失败".into());
         }
 
@@ -1344,7 +1541,6 @@ fn winhttp_request(
         if sent == 0 || WinHttpReceiveResponse(h_req, std::ptr::null_mut()) == 0 {
             WinHttpCloseHandle(h_req);
             WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
             return Err("发送认证请求失败或超时".into());
         }
 
@@ -1381,7 +1577,6 @@ fn winhttp_request(
 
         WinHttpCloseHandle(h_req);
         WinHttpCloseHandle(h_conn);
-        WinHttpCloseHandle(h_sess);
 
         let text = match std::str::from_utf8(&raw) {
             Ok(s) => s.to_string(),

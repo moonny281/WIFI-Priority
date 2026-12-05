@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +30,36 @@ namespace WifiPriority.Services
     public sealed class CampusAuthService
     {
         const string DefaultProbeUrl = "http://www.msftconnecttest.com/redirect";
+
+        // 进程级复用 HttpClient（Keep-Alive 连接池 + 零代理 + 自签名证书放行），实现毫秒级直连认证
+        static readonly HttpClient FastHttp = new HttpClient(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            AllowAutoRedirect = true,
+            ConnectTimeout = TimeSpan.FromMilliseconds(1500),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = (_, __, ___, ____) => true
+            }
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(4)
+        };
+
+        static readonly object _envLock = new object();
+        static Task<CoreWebView2Environment> _sharedEnv;
+        static Task<CoreWebView2Environment> GetWebViewEnvAsync()
+        {
+            lock (_envLock)
+            {
+                if (_sharedEnv == null || _sharedEnv.IsFaulted || _sharedEnv.IsCanceled)
+                    _sharedEnv = CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
+                return _sharedEnv;
+            }
+        }
+
+        static string FormatElapsed(long ms) => ms < 1000 ? $"{ms} ms" : $"{ms / 1000.0:0.00} 秒";
 
         readonly AppSettings _s;
         readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -139,14 +170,16 @@ namespace WifiPriority.Services
             bool keepVisibleOnFail = false;
             try
             {
-                if (cfg.Mode == "Http" && !visible && string.IsNullOrWhiteSpace(cfg.HttpUrl))
+                bool hasHttp = !string.IsNullOrWhiteSpace(cfg.HttpUrl);
+                bool httpOnly = cfg.Mode == "Http" && !visible;
+                if (httpOnly && !hasHttp)
                 {
                     string m = "HTTP 直连模式未填写认证接口 URL，请先配置或使用“内置登录并抓取凭证”";
                     EmitStatus("failed", m, retry);
                     Log?.Invoke("校园网认证：" + m);
                     return;
                 }
-                if ((cfg.Mode != "Http" || visible) && (string.IsNullOrEmpty(cfg.Username) || string.IsNullOrEmpty(cfg.Password)))
+                if (!httpOnly && !hasHttp && (string.IsNullOrEmpty(cfg.Username) || string.IsNullOrEmpty(cfg.Password)))
                 {
                     string m = "未填写校园网账号或密码";
                     EmitStatus("failed", m, retry);
@@ -155,21 +188,34 @@ namespace WifiPriority.Services
                 }
 
                 var sw = Stopwatch.StartNew();
-                string modeLabel = cfg.Mode == "Http" && !visible ? "HTTP 直连" : (visible ? "可视化自动填表" : "自动填表");
+                bool tryHttpFirst = !visible && hasHttp;
+                string modeLabel = tryHttpFirst ? "HTTP 极速直连" : (visible ? "可视化自动填表" : "自动填表");
                 string startMsg = retry > 1
                     ? $"正在进行校园网认证（{modeLabel}，第 {retry} 次重试）…"
                     : $"正在进行校园网认证（{modeLabel}，{reason}）…";
                 EmitStatus("authenticating", startMsg, retry);
                 Log?.Invoke("校园网认证：" + startMsg);
 
-                (bool ok, string detail) res = cfg.Mode == "Http" && !visible
-                    ? await RunHttpAuthAsync(cfg, ifIndex, ct)
-                    : await RunWebViewAuthAsync(cfg, ifIndex, manual, visible, ct);
+                (bool ok, string detail) res;
+                if (tryHttpFirst)
+                {
+                    res = await RunHttpAuthAsync(cfg, ifIndex, ct);
+                    if (!res.ok && !httpOnly && !ct.IsCancellationRequested
+                        && !string.IsNullOrEmpty(cfg.Username) && !string.IsNullOrEmpty(cfg.Password))
+                    {
+                        Log?.Invoke($"校园网认证：HTTP 极速直连未通过（{res.detail}），自动回退至 WebView2 自动填表…");
+                        res = await RunWebViewAuthAsync(cfg, ifIndex, manual, false, ct);
+                    }
+                }
+                else
+                {
+                    res = await RunWebViewAuthAsync(cfg, ifIndex, manual, visible, ct);
+                }
 
                 if (res.ok)
                 {
                     lock (_lk) _retryCount = 0;
-                    string msg = $"认证成功（{res.detail}，用时 {sw.Elapsed.TotalSeconds:0.0} 秒）";
+                    string msg = $"认证成功（{res.detail}，用时 {FormatElapsed(sw.ElapsedMilliseconds)}）";
                     EmitStatus("ok", msg, 0);
                     Log?.Invoke("校园网认证：" + msg);
                 }
@@ -343,6 +389,8 @@ namespace WifiPriority.Services
             string js = BuildAutofillJs(cfg);
 
             var readyTcs = new TaskCompletionSource<string>();
+            var submittedTcs = new TaskCompletionSource<bool>();
+            CapturePayload learned = null;
             Application.Current?.Dispatcher.BeginInvoke(new Action(async () =>
             {
                 try
@@ -356,15 +404,26 @@ namespace WifiPriority.Services
                     _hiddenWin = win;
                     win.Show();
                     if (visible) win.Activate();
-                    var env = await CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
+                    var env = await GetWebViewEnvAsync();
                     await wv.EnsureCoreWebView2Async(env);
                     wv.CoreWebView2.WebMessageReceived += (_, e) =>
                     {
                         try
                         {
                             var p = JsonSerializer.Deserialize<CapturePayload>(e.TryGetWebMessageAsString());
-                            if (p != null && p.kind == "log" && !string.IsNullOrWhiteSpace(p.logMsg))
+                            if (p == null) return;
+                            if (p.kind == "submitted")
+                            {
+                                submittedTcs.TrySetResult(true);
+                            }
+                            else if (p.kind == "learn" && !string.IsNullOrWhiteSpace(p.httpUrl))
+                            {
+                                learned = p;
+                            }
+                            else if (p.kind == "log" && !string.IsNullOrWhiteSpace(p.logMsg))
+                            {
                                 Log?.Invoke("校园网认证[页面]：" + p.logMsg);
+                            }
                         }
                         catch { }
                     };
@@ -382,12 +441,18 @@ namespace WifiPriority.Services
             if (initErr != null) return (false, initErr);
 
             var deadline = DateTime.UtcNow.AddSeconds(15);
-            try { await Task.Delay(1400, ct); } catch { return (false, "已取消"); }
+            try { await Task.WhenAny(submittedTcs.Task, Task.Delay(600, ct)); }
+            catch { return (false, "已取消"); }
             while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
             {
                 if (!manual && !StillOnCampus(cfg)) return (false, "已切换到其他网络，取消本次认证");
-                if (await CheckWanAsync(ifIndex)) return (true, "公网已连通");
-                try { await Task.Delay(900, ct); } catch { return (false, "已取消"); }
+                if (await CheckWanAsync(ifIndex, 450))
+                {
+                    if (learned != null) ApplyLearnedHttp(learned);
+                    return (true, "公网已连通");
+                }
+                int waitMs = submittedTcs.Task.IsCompleted ? 200 : 450;
+                try { await Task.Delay(waitMs, ct); } catch { return (false, "已取消"); }
             }
             return (false, visible
                 ? "15 秒内公网未连通，已保留测试窗口供你查看原因"
@@ -404,13 +469,6 @@ namespace WifiPriority.Services
             string headers = ExpandTemplate(cfg.HttpHeaders, cfg, ip, mac);
             var method = string.Equals(cfg.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ? HttpMethod.Get : HttpMethod.Post;
 
-            using var handler = new HttpClientHandler
-            {
-                UseProxy = false,
-                AllowAutoRedirect = true,
-                ServerCertificateCustomValidationCallback = (_, __, ___, ____) => true
-            };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
             using var req = new HttpRequestMessage(method, url);
             req.Headers.TryAddWithoutValidation("User-Agent", "WifiPriority/1.3");
             foreach (var rawLine in (headers ?? "").Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
@@ -433,22 +491,31 @@ namespace WifiPriority.Services
             }
 
             HttpResponseMessage resp;
-            try { resp = await client.SendAsync(req, ct); }
+            try { resp = await FastHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct); }
             catch (Exception ex) { return (false, "请求失败：" + ex.Message); }
 
-            int code = (int)resp.StatusCode;
+            int code;
             string respText = "";
-            try { respText = await resp.Content.ReadAsStringAsync(); } catch { }
+            using (resp)
+            {
+                code = (int)resp.StatusCode;
+                try { respText = await resp.Content.ReadAsStringAsync(); } catch { }
+            }
             if (code < 200 || code >= 400) return (false, $"认证接口返回 HTTP {code}");
 
             string kw = (cfg.HttpSuccessKeyword ?? "").Trim();
             if (kw.Length > 0 && respText.Contains(kw, StringComparison.Ordinal))
                 return (true, $"HTTP {code}，匹配关键字“{kw}”");
 
-            for (int i = 0; i < 4 && !ct.IsCancellationRequested; i++)
+            // 0 ms 立即首检，随后快速退避（120 / 200 / 350 / 500 ms）
+            foreach (int delayMs in new[] { 0, 120, 200, 350, 500 })
             {
-                if (await CheckWanAsync(ifIndex)) return (true, $"HTTP {code}，公网已连通");
-                try { await Task.Delay(800, ct); } catch { break; }
+                if (ct.IsCancellationRequested) break;
+                if (delayMs > 0)
+                {
+                    try { await Task.Delay(delayMs, ct); } catch { break; }
+                }
+                if (await CheckWanAsync(ifIndex, 450)) return (true, $"HTTP {code}，公网已连通");
             }
             return (false, kw.Length > 0 ? $"HTTP {code}，响应未包含“{kw}”且公网仍不通" : $"HTTP {code}，公网仍未连通");
         }
@@ -483,7 +550,7 @@ namespace WifiPriority.Services
                     win.Show();
                     win.Activate();
 
-                    var env = await CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
+                    var env = await GetWebViewEnvAsync();
                     await wv.EnsureCoreWebView2Async(env);
                     wv.CoreWebView2.WebMessageReceived += (_, e) =>
                     {
@@ -539,7 +606,7 @@ namespace WifiPriority.Services
                     var (win, wv, _) = CreateBrowserWindow("校园网认证页面", url, "可在顶部输入网址或点“设为认证链接”", visible: true);
                     win.Show();
                     win.Activate();
-                    var env = await CoreWebView2Environment.CreateAsync(null, WebViewDataDir);
+                    var env = await GetWebViewEnvAsync();
                     await wv.EnsureCoreWebView2Async(env);
                     wv.CoreWebView2.Navigate(url);
                 }
@@ -618,7 +685,7 @@ namespace WifiPriority.Services
                 if (!string.IsNullOrWhiteSpace(p.httpContentType)) c.HttpContentType = p.httpContentType.Trim();
                 if (!string.IsNullOrWhiteSpace(p.httpHeaders)) c.HttpHeaders = p.httpHeaders.Trim();
                 if (p.httpBody != null) c.HttpBody = Parameterize(p.httpBody, c.Username, c.Password, ip);
-                parts.Add($"请求模板 {c.HttpMethod} {c.HttpUrl}");
+                parts.Add($"请求模板 {c.HttpMethod} {c.HttpUrl}（后续将自动启用毫秒级 HTTP 极速直连）");
                 updated = true;
             }
             if (string.IsNullOrWhiteSpace(c.Ssid))
@@ -637,6 +704,24 @@ namespace WifiPriority.Services
                 SettingsCaptured?.Invoke();
             }
             return updated;
+        }
+
+        void ApplyLearnedHttp(CapturePayload p)
+        {
+            if (p == null || string.IsNullOrWhiteSpace(p.httpUrl) || !p.httpUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                return;
+            var (ip, _) = GetIfaceIpMac(GetCurrentIfIndex());
+            var c = _s.CampusAuth ?? (_s.CampusAuth = new CampusAuthConfig());
+            c.HttpUrl = Parameterize(p.httpUrl.Trim(), c.Username, c.Password, ip);
+            if (!string.IsNullOrWhiteSpace(p.httpMethod))
+                c.HttpMethod = p.httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) ? "GET" : "POST";
+            if (!string.IsNullOrWhiteSpace(p.httpContentType)) c.HttpContentType = p.httpContentType.Trim();
+            if (!string.IsNullOrWhiteSpace(p.httpHeaders)) c.HttpHeaders = p.httpHeaders.Trim();
+            if (p.httpBody != null) c.HttpBody = Parameterize(p.httpBody, c.Username, c.Password, ip);
+            c.Sanitize();
+            SettingsStore.Save(_s);
+            Log?.Invoke($"校园网认证：已自动学习认证接口（{c.HttpMethod} {c.HttpUrl}），下次将自动启用毫秒级 HTTP 极速直连");
+            SettingsCaptured?.Invoke();
         }
 
         // ---------------- 工具函数 ----------------
@@ -726,12 +811,12 @@ namespace WifiPriority.Services
         static readonly string[] WanTargets = { "223.5.5.5", "1.1.1.1", "114.114.114.114" };
         const int IpUnicastIf = 31;
 
-        static async Task<bool> CheckWanAsync(int ifIndex)
+        static async Task<bool> CheckWanAsync(int ifIndex, int timeoutMs = 900)
         {
             var tasks = WanTargets.Select(async t =>
             {
                 using var s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-                using var cts = new CancellationTokenSource(1200);
+                using var cts = new CancellationTokenSource(timeoutMs);
                 try
                 {
                     if (ifIndex > 0)
@@ -763,12 +848,81 @@ namespace WifiPriority.Services
     pSel: {JsStr(cfg.PassSelector)},
     sSel: {JsStr(cfg.SubmitSelector)}
   }};
-  function logPage(msg) {{
+  function postBack(obj) {{
     try {{
       if (window.chrome && window.chrome.webview)
-        window.chrome.webview.postMessage(JSON.stringify({{ kind: 'log', logMsg: msg }}));
+        window.chrome.webview.postMessage(JSON.stringify(obj));
     }} catch (e) {{}}
   }}
+  function logPage(msg) {{ postBack({{ kind: 'log', logMsg: msg }}); }}
+  function toAbs(u) {{ try {{ return new URL(u, location.href).href; }} catch (e) {{ return String(u || ''); }} }}
+  function looksLikeAuth(url, body) {{
+    const s = (url + ' ' + body).toLowerCase();
+    if (CFG.user && s.includes(CFG.user.toLowerCase())) return true;
+    return /login|auth|portal|drcom|eportal|webauth|do_login|srun|chkstatus|connect/i.test(s);
+  }}
+  function emitLearn(url, method, ct, body) {{
+    if (!url || !url.startsWith('http')) return;
+    postBack({{
+      kind: 'learn',
+      httpUrl: url,
+      httpMethod: method || 'POST',
+      httpContentType: ct || 'application/x-www-form-urlencoded',
+      httpHeaders: location.href.startsWith('http') ? ('Referer: ' + location.href) : '',
+      httpBody: body || ''
+    }});
+  }}
+  const origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (origFetch) {{
+    window.fetch = function(input, init) {{
+      try {{
+        const url = toAbs(typeof input === 'string' ? input : (input && input.url) || '');
+        const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        let body = '';
+        if (init && init.body != null) body = typeof init.body === 'string' ? init.body : (init.body instanceof URLSearchParams ? init.body.toString() : '');
+        if (looksLikeAuth(url, body)) {{
+          let ct = '';
+          if (init && init.headers) {{
+            const h = init.headers;
+            if (typeof h.get === 'function' && h.get('content-type')) ct = h.get('content-type');
+            else if (h['Content-Type'] || h['content-type']) ct = h['Content-Type'] || h['content-type'];
+          }}
+          emitLearn(url, method, ct, body);
+        }}
+      }} catch (e) {{}}
+      return origFetch.apply(this, arguments);
+    }};
+  }}
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  const origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function(m, u) {{ this.__wpM = (m || 'GET').toUpperCase(); this.__wpU = toAbs(u); this.__wpCt = ''; return origOpen.apply(this, arguments); }};
+  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {{ if (String(k).toLowerCase() === 'content-type') this.__wpCt = String(v); return origSetHdr.apply(this, arguments); }};
+  XMLHttpRequest.prototype.send = function(body) {{
+    try {{
+      const bStr = typeof body === 'string' ? body : (body instanceof URLSearchParams ? body.toString() : '');
+      if (looksLikeAuth(this.__wpU || '', bStr)) emitLearn(this.__wpU || '', this.__wpM || 'POST', this.__wpCt, bStr);
+    }} catch (e) {{}}
+    return origSend.apply(this, arguments);
+  }};
+  function learnForm(form) {{
+    try {{
+      const fd = new FormData(form);
+      const params = new URLSearchParams();
+      fd.forEach((v, k) => {{ if (typeof v === 'string') params.append(k, v); }});
+      emitLearn(toAbs(form.action || location.href), (form.method || 'POST').toUpperCase(), 'application/x-www-form-urlencoded', params.toString());
+    }} catch (e) {{}}
+  }}
+  document.addEventListener('submit', (e) => {{ if (e.target instanceof HTMLFormElement) learnForm(e.target); }}, true);
+  const origFormSubmit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function() {{ learnForm(this); return origFormSubmit.apply(this, arguments); }};
+  const origAppend = Node.prototype.appendChild;
+  Node.prototype.appendChild = function(node) {{
+    try {{
+      if (node && node.tagName === 'SCRIPT' && node.src && looksLikeAuth(node.src, '')) emitLearn(toAbs(node.src), 'GET', '', '');
+    }} catch (e) {{}}
+    return origAppend.apply(this, arguments);
+  }};
   function isNotHidden(el) {{
     if (!el) return false;
     if ((el.type || '').toLowerCase() === 'hidden') return false;
@@ -869,11 +1023,14 @@ namespace WifiPriority.Services
   }}
   let tries = 0;
   let submits = 0;
+  let obs = null;
   function attempt() {{
+    if (submits >= 2) return;
     tries++;
     const pEl = findPass();
     const uEl = findUser(pEl);
     if (uEl && pEl) {{
+      if (obs) {{ try {{ obs.disconnect(); }} catch (e) {{}} obs = null; }}
       submits++;
       setVal(uEl, CFG.user);
       setVal(pEl, CFG.pass);
@@ -887,18 +1044,26 @@ namespace WifiPriority.Services
           pEl.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }}));
           if (pEl.form) {{ try {{ if (pEl.form.requestSubmit) pEl.form.requestSubmit(); else pEl.form.submit(); }} catch (e) {{}} }}
         }}
-      }}, 350);
-      if (submits < 2) setTimeout(attempt, 3200);
+        postBack({{ kind: 'submitted' }});
+      }}, 50);
+      if (submits < 2) setTimeout(attempt, 1800);
       return;
     }}
-    if (tries === 6) {{
+    if (tries === 8) {{
       const cnt = document.querySelectorAll('input').length;
       logPage('页面 ' + location.href + ' 暂未找到账号/密码框（当前共 ' + cnt + ' 个 input）');
     }}
-    if (tries < 18) setTimeout(attempt, 500);
+    if (tries < 30) setTimeout(attempt, 200);
   }}
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(attempt, 400));
-  else setTimeout(attempt, 400);
+  function startWatch() {{
+    attempt();
+    if (submits === 0 && typeof MutationObserver !== 'undefined') {{
+      obs = new MutationObserver(() => {{ if (submits === 0) attempt(); }});
+      obs.observe(document.documentElement || document, {{ childList: true, subtree: true }});
+    }}
+  }}
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startWatch);
+  else startWatch();
 }})();";
 
         static string BuildCaptureJs(string preUser, string prePass) => $@"(function() {{

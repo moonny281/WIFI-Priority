@@ -383,6 +383,7 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
         st.prev = Some(snap);
     }
 
+    let is_campus = s.campus_auth.matches_ssid(&st.ssid);
     // —— 刚连上：等 DHCP/网关就绪（事件唤醒 + 上限），取代旧版固定的 12 秒 ——
     if st.gw.is_none() {
         st.gw = hw.gateway(snap.if_index);
@@ -395,9 +396,10 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
         }
         st.next_wan_at = now; // 网关一就绪就立刻验一次公网
         // 顺便 ping 一次网关：回过 ICMP 的网关，之后 ICMP 不通就是真的不通（快速判死）；不回的网关走保守流程
+        // 校园网场景缩短首次 ping 超时，避免网关禁 ping 时拖慢首次公网检测与认证触发
         st.seen_tries = 1;
         st.next_seen_at = now + 1500;
-        if hw.ping(st.gw.unwrap(), 500) {
+        if hw.ping(st.gw.unwrap(), if is_campus { 150 } else { 500 }) {
             st.gw_icmp_seen = true;
             st.last_rx_at = now;
         }
@@ -451,7 +453,13 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
 
     // —— L2-②：公网（到期，或刚被怀疑过）——
     if now >= st.next_wan_at || (suspect && (gw_alive || st.gw_no_icmp)) {
-        if hw.wan_ok(snap.if_index, wan_timeout) {
+        // 校园网快速路径：公网探测超时收紧至 450 ms，且首次不通即立刻触发认证（不判死、不回落）
+        let eff_wan_timeout = if is_campus {
+            Duration::from_millis((s.wan_timeout_ms.max(1) as u64).min(450))
+        } else {
+            wan_timeout
+        };
+        if hw.wan_ok(snap.if_index, eff_wan_timeout) {
             st.wan_fail = 0;
             st.last_rx_at = now; // 公网通：链路是活的
             st.out_since_rx = 0;
@@ -462,6 +470,9 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
         st.wan_fail += 1;
         if st.bad_since == 0 {
             st.bad_since = now;
+        }
+        if is_campus {
+            return Verdict::NoInternet;
         }
         st.next_wan_at = now + 500; // 失败后 0.5 秒内复测，连续 2 次才下结论
         if st.wan_fail >= 2 {
@@ -496,7 +507,8 @@ pub fn spawn_monitor(
         let mut st = LinkState::default();
         let mut was_campus = false;
         loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
+            let poll_ms = if was_campus && st.gw.is_none() { 100 } else { 250 };
+            match rx.recv_timeout(Duration::from_millis(poll_ms)) {
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -527,8 +539,9 @@ pub fn spawn_monitor(
             was_campus = is_campus;
 
             let now = now_ms();
-            // 程序刚发出连接请求（正在切换网络）：旧连接掉线是我们自己造成的，这段时间不评估、也不判死
-            if now < sh.switch_until.load(Ordering::Relaxed) {
+            // 程序刚发出连接请求（正在切换网络）：旧连接掉线是我们自己造成的，这段时间不评估、也不判死；
+            // 但已连上指定校园网时跳过 3 秒等待以实现毫秒级触发认证（下方判死逻辑仍有 still_current 保护）
+            if !is_campus && now < sh.switch_until.load(Ordering::Relaxed) {
                 st = LinkState::default();
                 continue;
             }
@@ -559,7 +572,7 @@ pub fn spawn_monitor(
                 st.healthy_since = 0;
                 st.wan_fail = 0;
                 st.bad_since = 0;
-                st.recheck_at = now + 2500;
+                st.recheck_at = now + 1000;
                 if !sh.campus_auth_busy.load(Ordering::Relaxed) {
                     sh.send_campus_auth(AuthReq::Auto {
                         ssid: c.ssid.clone(),
