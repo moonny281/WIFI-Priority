@@ -30,6 +30,7 @@ namespace WifiPriority.Services
         DateTime _pausedUntil = DateTime.MinValue;
         long _lastScanAt = -100000;
         volatile bool _scanBusy;
+        int _huntRr;              // 猎取模式定向扫描 / 全信道扫描交替计数
         string _lastSig = "";
         long _lastPublishAt;
         volatile string _curSsid;
@@ -124,7 +125,7 @@ namespace WifiPriority.Services
             if (code == 7) { _fresh.ScanDone(Now); _dec.NoteScanDone(Now); }   // 断线后用它判断原网络是不是真的没了（热点被关）
             // 断线类通知（ACM disconnecting/disconnected、MSM disassociating/disconnected）：300 ms 后立刻扫描一次，
             // 马上知道刚才的网络还在不在、下一个网络是否可用。延后 300 ms 是为了不打断用户手动换网的关联过程。
-            if (code == 20 || code == 21 || code == (WlanClient.MsmFlag | 9) || code == (WlanClient.MsmFlag | 10)) _scanAsapAt = Now + 300;
+            if (code == 20 || code == 21 || code == (WlanClient.MsmFlag | 9) || code == (WlanClient.MsmFlag | 10)) _scanAsapAt = Now + 120;
             // 断线通知打一行日志：通知到来的时刻和“判死”的时刻对比，就能知道手机关热点时有没有发断开帧
             // （通知比判死早 = 有断开帧；通知比判死晚好几秒 = 没有，Windows 靠信标丢失才发现）
             string noteName = code == 20 ? "ACM 正在断开" : code == 21 ? "ACM 已断开"
@@ -163,26 +164,40 @@ namespace WifiPriority.Services
 
         void StartScanIfDue(long now)
         {
-            // 链路监视怀疑当前连接已经没有回音（热点可能刚被关，驱动正在处理断线）：暂停扫描，别给正在出问题的驱动添乱
-            if (_linkSuspect) return;
+            bool asap = _scanAsapAt != 0 && now >= _scanAsapAt;
+            // 链路监视判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受 _linkSuspect / 扫描间隔 / “正在连接”保护限制
+            bool urgent = _urgentScan;
+            _urgentScan = false;
+            // 仅非紧急情况下，链路监视怀疑当前连接正在断线时短暂停扫，避免干扰驱动处理断线
+            if (!urgent && !asap && _linkSuspect) return;
             long normalGap = _s.ScanIntervalSec <= 0 ? 400 : _s.ScanIntervalSec * 1000L;
-            // 猎取模式（有更高优先级的已保存网络现在看不到，或者当前不可用 / 未连接）：用更短的间隔扫描，热点一打开就能看到并连上。
+            // 猎取模式（有更高优先级的已保存网络尚未就绪，或当前不可用 / 未连接）：用更短的间隔扫描，热点一打开就能看到并连上。
             // 正在大流量（视频通话 / 下载）时不加速，免得扫描打断它。
             bool busy = Traffic.BusyBps > 1500000;
             long gap = _s.HuntScanMs > 0 && _dec.Hunting && !busy ? Math.Min(normalGap, _s.HuntScanMs) : normalGap;
-            bool asap = _scanAsapAt != 0 && now >= _scanAsapAt;
-            // 链路监视判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受扫描间隔与“正在连接”保护限制
-            bool urgent = _urgentScan;
-            _urgentScan = false;
             if (!urgent && !asap && now - _lastScanAt < gap) return;
             // 正在连接时不扫描：用户在 Windows 里手动连、或我们自己刚发出的连接请求。
             // 有些网卡驱动在关联过程中被扫描打断会直接报“无法连接网络”（手机热点响应慢，更容易中招）。
             if (!urgent && _connectingSeenAt != 0 && now - _connectingSeenAt < 2000) return;
             if (_dec.ActiveTarget != null) return;
-            if (_scanBusy && now - _lastScanAt < 6000) return;      // 上一次扫描还没完成
+            if (_scanBusy && now - _lastScanAt < 2500) return;      // 上一次扫描还没完成（2.5 秒兜底，防止驱动丢 ACM 7 通知导致长卡顿）
             _lastScanAt = now;
             if (asap) _scanAsapAt = 0;
-            bool ok = _wlan.Scan();
+            bool ok;
+            var targets = _dec.HuntTargets;
+            if (!urgent && !asap && _dec.Hunting && targets.Count > 0)
+            {
+                bool useDirected = (_huntRr % 2) == 0;
+                int idx = (_huntRr / 2) % targets.Count;
+                _huntRr = unchecked(_huntRr + 1);
+                if (useDirected)
+                {
+                    ok = _wlan.ScanDirected(targets[idx]);
+                    if (!ok) ok = _wlan.Scan();
+                }
+                else ok = _wlan.Scan();
+            }
+            else ok = _wlan.Scan();
             _scanBusy = ok;   // 请求没被接受就不会有“扫描完成”通知，别挂着空等
         }
 

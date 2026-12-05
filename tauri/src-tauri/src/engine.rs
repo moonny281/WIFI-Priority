@@ -96,6 +96,7 @@ struct Engine<H: Host> {
     last_scan_at: i64,
     connecting_seen_at: i64, // 最近一次看到“正在连接”的时间
     scan_busy: bool,
+    hunt_rr: usize, // 猎取模式定向扫描 / 全信道扫描交替计数
     last_sig: u64, // 状态指纹（哈希）：每个 tick 都比较，不再拼接大字符串
     last_pub_at: i64,
     cur_ssid: Arc<Mutex<Option<String>>>, // 仅 netsh 兼容模式的旧联网检测使用
@@ -123,6 +124,7 @@ impl<H: Host> Engine<H> {
             last_scan_at: -100_000,
             connecting_seen_at: 0,
             scan_busy: false,
+            hunt_rr: 0,
             last_sig: 0,
             last_pub_at: 0,
             cur_ssid: Arc::new(Mutex::new(None)),
@@ -191,7 +193,7 @@ impl<H: Host> Engine<H> {
         // 断线类通知（ACM disconnecting/disconnected、MSM disassociating/disconnected）：300 ms 后立刻扫描一次，
         // 马上知道刚才的网络还在不在、下一个网络是否可用。延后 300 ms 是为了不打断用户手动换网的关联过程。
         if code == 20 || code == 21 || code == native::MSM_DISASSOCIATING || code == native::MSM_DISCONNECTED {
-            self.sh.scan_asap.store(now_ms() + 300, std::sync::atomic::Ordering::Relaxed);
+            self.sh.scan_asap.store(now_ms() + 120, std::sync::atomic::Ordering::Relaxed);
         }
         // 断线通知打一行日志：通知到来的时刻和“判死”的时刻对比，就能知道手机关热点时有没有发断开帧
         // （通知比判死早 = 有断开帧；通知比判死晚好几秒 = 没有，Windows 靠信标丢失才发现）
@@ -213,13 +215,17 @@ impl<H: Host> Engine<H> {
     }
 
     fn start_scan_if_due(&mut self, s: &Settings) {
-        // 链路监视怀疑当前连接已经没有回音（热点可能刚被关，驱动正在处理断线）：暂停扫描，别给正在出问题的驱动添乱
-        if self.sh.link_suspect.load(std::sync::atomic::Ordering::Relaxed) {
+        let now = now_ms();
+        let asap_at = self.sh.scan_asap.load(std::sync::atomic::Ordering::Relaxed);
+        let asap = asap_at != 0 && now >= asap_at;
+        // 链路监视线程判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受 link_suspect / 扫描间隔 / “正在连接”保护限制
+        let urgent = self.sh.urgent_scan.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // 仅非紧急情况下，链路监视怀疑当前连接正在断线时短暂停扫，避免干扰驱动处理断线
+        if !urgent && !asap && self.sh.link_suspect.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let now = now_ms();
         let normal_gap = if s.scan_interval_sec <= 0 { 400 } else { s.scan_interval_sec * 1000 };
-        // 猎取模式（有更高优先级的已保存网络现在看不到，或者当前不可用 / 未连接）：用更短的间隔扫描，热点一打开就能看到并连上。
+        // 猎取模式（有更高优先级的已保存网络尚未就绪，或当前不可用 / 未连接）：用更短的间隔扫描，热点一打开就能看到并连上。
         // 正在大流量（视频通话 / 下载）时不加速，免得扫描打断它。
         let busy = self.sh.busy_bps.load(std::sync::atomic::Ordering::Relaxed) > 1_500_000;
         let gap = if s.hunt_scan_ms > 0 && self.dec.hunting() && !busy {
@@ -227,10 +233,6 @@ impl<H: Host> Engine<H> {
         } else {
             normal_gap
         };
-        let asap_at = self.sh.scan_asap.load(std::sync::atomic::Ordering::Relaxed);
-        let asap = asap_at != 0 && now >= asap_at;
-        // 链路监视线程判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受扫描间隔与“正在连接”保护限制
-        let urgent = self.sh.urgent_scan.swap(false, std::sync::atomic::Ordering::Relaxed);
         if !urgent && !asap && now - self.last_scan_at < gap {
             return;
         }
@@ -242,8 +244,8 @@ impl<H: Host> Engine<H> {
         if self.dec.active_target().is_some() {
             return;
         }
-        if self.scan_busy && now - self.last_scan_at < 6000 {
-            return; // 上一次扫描还没完成
+        if self.scan_busy && now - self.last_scan_at < 2500 {
+            return; // 上一次扫描还没完成（2.5 秒兜底，防止驱动丢 ACM 7 通知导致长卡顿）
         }
         self.last_scan_at = now;
         if asap {
@@ -251,7 +253,22 @@ impl<H: Host> Engine<H> {
         }
         let mut ok = false;
         if let Some(c) = &self.client {
-            ok = c.scan();
+            let targets = self.dec.hunt_targets();
+            if !urgent && !asap && self.dec.hunting() && !targets.is_empty() {
+                let use_directed = (self.hunt_rr % 2) == 0;
+                let idx = (self.hunt_rr / 2) % targets.len();
+                self.hunt_rr = self.hunt_rr.wrapping_add(1);
+                if use_directed {
+                    ok = c.scan_directed(&targets[idx]);
+                    if !ok {
+                        ok = c.scan();
+                    }
+                } else {
+                    ok = c.scan();
+                }
+            } else {
+                ok = c.scan();
+            }
         }
         // 请求没被接受就不会有“扫描完成”通知，别把 scan_busy 挂着空等
         self.scan_busy = ok;

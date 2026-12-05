@@ -427,8 +427,11 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
     // —— L2-①：网关 ICMP ——
     if probe_due && !st.gw_no_icmp {
         st.next_hb_at = now + s.heartbeat_ms;
-        let pm = if st.gw_icmp_seen { 300 } else { 400 };
-        gw_alive = hw.ping(gw, pm) || hw.ping(gw, pm);
+        gw_alive = if st.gw_icmp_seen {
+            hw.ping(gw, 200) || hw.ping(gw, 250)
+        } else {
+            hw.ping(gw, 400) || hw.ping(gw, 400)
+        };
         if gw_alive {
             st.gw_icmp_seen = true;
             st.last_rx_at = now; // 网关回了应答，链路是活的
@@ -453,9 +456,11 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
 
     // —— L2-②：公网（到期，或刚被怀疑过）——
     if now >= st.next_wan_at || (suspect && (gw_alive || st.gw_no_icmp)) {
-        // 校园网快速路径：公网探测超时收紧至 450 ms，且首次不通即立刻触发认证（不判死、不回落）
+        // 校园网快速路径：450 ms；非校园网怀疑上游断网（网关通但入站停滞）：收紧至 600 ms
         let eff_wan_timeout = if is_campus {
             Duration::from_millis((s.wan_timeout_ms.max(1) as u64).min(450))
+        } else if suspect {
+            Duration::from_millis((s.wan_timeout_ms.max(1) as u64).min(600))
         } else {
             wan_timeout
         };
@@ -464,7 +469,16 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
             st.last_rx_at = now; // 公网通：链路是活的
             st.out_since_rx = 0;
             st.bad_since = 0;
-            st.next_wan_at = now + s.wan_interval_sec * 1000;
+            // 非校园网且下方存在可回落的低优先级网络时，将常态公网巡检上限收紧到 2.5 秒（更快发现热点断上游）
+            let has_fallback = !is_campus
+                && s.priorities.len() > 1
+                && s.priorities.last().map(|x| x != &st.ssid).unwrap_or(true);
+            let wan_gap = if has_fallback {
+                (s.wan_interval_sec * 1000).min(2500)
+            } else {
+                s.wan_interval_sec * 1000
+            };
+            st.next_wan_at = now + wan_gap;
             return Verdict::Healthy;
         }
         st.wan_fail += 1;
@@ -474,7 +488,7 @@ pub fn evaluate<H: Hw>(hw: &H, st: &mut LinkState, guid: &[u8; 16], s: &Settings
         if is_campus {
             return Verdict::NoInternet;
         }
-        st.next_wan_at = now + 500; // 失败后 0.5 秒内复测，连续 2 次才下结论
+        st.next_wan_at = now + if suspect { 250 } else { 400 }; // 失败后快速复测，连续 2 次才下结论
         if st.wan_fail >= 2 {
             return Verdict::NoInternet;
         }
@@ -543,26 +557,33 @@ pub fn spawn_monitor(
             // 但已连上指定校园网时跳过 3 秒等待以实现毫秒级触发认证（下方判死逻辑仍有 still_current 保护）
             if !is_campus && now < sh.switch_until.load(Ordering::Relaxed) {
                 st = LinkState::default();
+                sh.link_suspect.store(false, Ordering::Relaxed);
                 continue;
             }
             if st.ssid != c.ssid || st.connected_at != c.connected_at {
                 st = LinkState::new(&c.ssid, c.connected_at, now);
+                sh.link_suspect.store(false, Ordering::Relaxed);
             }
             // 已经判死（或正在等待校园网重测）：降低复查频率，别每 250 ms 反复发探测包
             if (st.reported || (is_campus && st.recheck_at > now)) && now < st.recheck_at {
+                if is_campus {
+                    sh.link_suspect.store(false, Ordering::Relaxed);
+                }
                 continue;
             }
 
             let silent = sh.cur_silent.load(Ordering::Relaxed);
             let t_eval = std::time::Instant::now();
             let verdict = evaluate(&hw, &mut st, &c.guid, &s, now, silent);
-            sh.link_suspect.store(st.suspect && !st.reported, Ordering::Relaxed);
+            // 校园网未认证/重测期间绝不置位 link_suspect，否则会冻结引擎的高优先级猎取扫描
+            sh.link_suspect.store(!is_campus && st.suspect && !st.reported, Ordering::Relaxed);
             if t_eval.elapsed().as_millis() > 2500 {
                 log(&format!("链路监视本轮判定耗时 {} ms（探测被系统 / 驱动拖慢）", t_eval.elapsed().as_millis()));
             }
 
             // 校园网协同：网关可达但公网不通（未认证或中途下线）→ 触发自动认证，不判死、不回落低优先级
             if is_campus && verdict == Verdict::NoInternet {
+                sh.link_suspect.store(false, Ordering::Relaxed);
                 let if_index = st.prev.map(|p| p.if_index).unwrap_or(0);
                 let reason = if st.healthy_since > 0 {
                     "检测到校园网已下线，自动重新认证"

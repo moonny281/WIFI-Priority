@@ -141,12 +141,13 @@ namespace WifiPriority.Services
         }
 
         /// <summary>定向扫描某个 SSID（发送指向该 SSID 的探测请求）：比泛扫描更快，也能发现隐藏/弱信号网络。</summary>
-        public void ScanDirected(string ssid)
+        public bool ScanDirected(string ssid)
         {
-            if (_h == IntPtr.Zero || string.IsNullOrEmpty(ssid)) return;
+            if (_h == IntPtr.Zero || string.IsNullOrEmpty(ssid)) return false;
             var bytes = Encoding.UTF8.GetBytes(ssid);
-            if (bytes.Length == 0 || bytes.Length > 32) return;
+            if (bytes.Length == 0 || bytes.Length > 32) return false;
 
+            bool any = false;
             IntPtr p = Marshal.AllocHGlobal(36);               // DOT11_SSID：uSSIDLength(4) + ucSSID[32]
             try
             {
@@ -156,10 +157,11 @@ namespace WifiPriority.Services
                 for (int i = 0; i < _ifaces.Count; i++)
                 {
                     Guid g = _ifaces[i];
-                    try { WlanScan(_h, ref g, p, IntPtr.Zero, IntPtr.Zero); } catch { }
+                    try { if (WlanScan(_h, ref g, p, IntPtr.Zero, IntPtr.Zero) == 0) any = true; } catch { }
                 }
             }
             finally { Marshal.FreeHGlobal(p); }
+            return any;
         }
 
         // ---------- 读取 ----------

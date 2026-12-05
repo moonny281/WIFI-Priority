@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
-pub const CURRENT_SCHEMA: i64 = 7;
+pub const CURRENT_SCHEMA: i64 = 8;
 
 /// 启动时从旧配置迁移过“频段策略”（Global → Same）的标记，引擎启动后写一条日志告知用户。
 pub static BAND_POLICY_MIGRATED: AtomicBool = AtomicBool::new(false);
@@ -175,7 +175,7 @@ impl Default for Settings {
             wan_timeout_ms: 900,
             ip_wait_ms: 8000,
             disc_grace_ms: 400,
-            hunt_scan_ms: 1500,
+            hunt_scan_ms: 1000,
             overlay_show_traffic: true,
             overlay_native: true,
             notify: true,
@@ -243,6 +243,10 @@ impl Settings {
             // 所以公网探测间隔 8 → 4 秒（探测只是三个 TCP 握手，开销可以忽略）。只迁移还停留在旧默认值上的设置。
             if s.schema_version < 6 && s.wan_interval_sec == 8 {
                 s.wan_interval_sec = 4;
+            }
+            // v1.3.4：猎取扫描默认间隔 1500 → 1000 ms，加速高优先级热点发现（仅迁移旧默认值）
+            if s.schema_version < 8 && s.hunt_scan_ms == 1500 {
+                s.hunt_scan_ms = 1000;
             }
             s.schema_version = CURRENT_SCHEMA;
         }

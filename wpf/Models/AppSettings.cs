@@ -86,7 +86,7 @@ namespace WifiPriority.Models
         public int IpWaitMs { get; set; } = 8000;          // 刚连上后等 DHCP/网关的上限
         public int DiscGraceMs { get; set; } = 400;        // 断开后的让路窗口（信号弱 / 扫描证明原网络已消失时自动为 0）
         // v1.1.9
-        public int HuntScanMs { get; set; } = 1500;        // 有更高优先级网络“还没出现”时的扫描间隔（毫秒；热点一开就能连上）；0 = 不加速，沿用 ScanIntervalSec
+        public int HuntScanMs { get; set; } = 1000;        // 有更高优先级网络“还没出现”时的扫描间隔（毫秒；热点一开就能连上）；0 = 不加速，沿用 ScanIntervalSec
         public bool OverlayShowTraffic { get; set; } = true;   // 悬浮框显示实时流量与用量
         public bool Notify { get; set; } = true;           // 切换时弹出托盘通知
 
@@ -199,7 +199,7 @@ namespace WifiPriority.Models
 
     public static class SettingsStore
     {
-        const int CurrentSchema = 7;
+        const int CurrentSchema = 8;
 
         /// <summary>启动时把旧配置里的“频段策略”从 Global 迁移成了 Same（引擎启动后写一条日志告知用户）。</summary>
         public static bool BandPolicyMigrated;
@@ -251,6 +251,7 @@ namespace WifiPriority.Models
                                 if (s.DiscGraceMs == 1200) s.DiscGraceMs = 400;
                             }
                             if (s.SchemaVersion < 6 && s.WanIntervalSec == 8) s.WanIntervalSec = 4;
+                            if (s.SchemaVersion < 8 && s.HuntScanMs == 1500) s.HuntScanMs = 1000;
                             s.SchemaVersion = CurrentSchema;
                         }
                         s.CampusAuth.Password = DpapiHelper.Decrypt(s.CampusAuth.Password);

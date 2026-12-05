@@ -133,14 +133,19 @@ namespace WifiPriority.Services
                     long now = Now;
                     // 程序刚发出连接请求（正在切换网络）：旧连接掉线是我们自己造成的，这段时间不评估、也不判死；
                     // 但已连上指定校园网时跳过 3 秒等待以实现毫秒级触发认证（下方判死逻辑仍有 stillCurrent 保护）
-                    if (!isCampus && (IsSwitching?.Invoke() ?? false)) { _ssid = null; continue; }
-                    if (_ssid != cur.Ssid || _connAt != cur.ConnectedAt) Reset(cur, now);
+                    if (!isCampus && (IsSwitching?.Invoke() ?? false)) { _ssid = null; SetSuspect?.Invoke(false); continue; }
+                    if (_ssid != cur.Ssid || _connAt != cur.ConnectedAt) { Reset(cur, now); SetSuspect?.Invoke(false); }
 
                     // 已经判死、而且仍然连着（没有别的网络可去）：降低复查频率，别每 250 ms 反复发探测包
-                    if ((_reported || (isCampus && _recheckAt > now)) && now < _recheckAt) continue;
+                    if ((_reported || (isCampus && _recheckAt > now)) && now < _recheckAt)
+                    {
+                        if (isCampus) SetSuspect?.Invoke(false);
+                        continue;
+                    }
 
                     var v = await EvaluateAsync(cur.IfGuid, now, isCampus);
-                    SetSuspect?.Invoke(_suspectNow && !_reported);
+                    // 校园网未认证/重测期间绝不置位 link_suspect，否则会冻结引擎的高优先级猎取扫描
+                    SetSuspect?.Invoke(!isCampus && _suspectNow && !_reported);
                     if (v == Verdict.Healthy)
                     {
                         if (_healthySince == 0) _healthySince = now;
@@ -149,6 +154,7 @@ namespace WifiPriority.Services
                     }
                     else if (isCampus && v == Verdict.NoInternet)
                     {
+                        SetSuspect?.Invoke(false);
                         string reason = _healthySince > 0 ? "检测到校园网已下线，自动重新认证" : "检测到校园网需要认证";
                         _healthySince = 0; _wanFail = 0; _badSince = 0;
                         _recheckAt = now + 1000;
@@ -267,8 +273,9 @@ namespace WifiPriority.Services
             if (probeDue && !_gwNoIcmp)
             {
                 _nextHb = now + _s.HeartbeatMs;
-                int pm = _gwIcmpSeen ? 300 : 400;
-                gwAlive = await PingAsync(_gw, pm) || await PingAsync(_gw, pm);
+                gwAlive = _gwIcmpSeen
+                    ? (await PingAsync(_gw, 200) || await PingAsync(_gw, 250))
+                    : (await PingAsync(_gw, 400) || await PingAsync(_gw, 400));
                 if (gwAlive)
                 {
                     _gwIcmpSeen = true; _lastRx = now; _outSinceRx = 0; _badSince = 0;   // 网关回了应答，链路是活的
@@ -290,18 +297,23 @@ namespace WifiPriority.Services
             // —— L2-②：公网（到期，或刚被怀疑过）——
             if (now >= _nextWan || (suspect && (gwAlive || _gwNoIcmp)))
             {
-                // 校园网快速路径：公网探测超时收紧至 450 ms，且首次不通即立刻触发认证（不判死、不回落）
-                int effTimeout = isCampus ? Math.Min(Math.Max(1, _s.WanTimeoutMs), 450) : _s.WanTimeoutMs;
+                // 校园网快速路径：450 ms；非校园网怀疑上游断网（网关通但入站停滞）：收紧至 600 ms
+                int effTimeout = isCampus
+                    ? Math.Min(Math.Max(1, _s.WanTimeoutMs), 450)
+                    : (suspect ? Math.Min(Math.Max(1, _s.WanTimeoutMs), 600) : _s.WanTimeoutMs);
                 if (await WanOkAsync(ifIndex, effTimeout))
                 {
                     _wanFail = 0; _lastRx = now; _outSinceRx = 0; _badSince = 0;
-                    _nextWan = now + _s.WanIntervalSec * 1000L;
+                    bool hasFallback = !isCampus && _s.Priorities != null && _s.Priorities.Count > 1
+                        && !string.Equals(_s.Priorities[_s.Priorities.Count - 1], _ssid, StringComparison.Ordinal);
+                    long wanGap = hasFallback ? Math.Min(_s.WanIntervalSec * 1000L, 2500L) : _s.WanIntervalSec * 1000L;
+                    _nextWan = now + wanGap;
                     return Verdict.Healthy;
                 }
                 _wanFail++;
                 if (_badSince == 0) _badSince = now;
                 if (isCampus) return Verdict.NoInternet;
-                _nextWan = now + 500;   // 失败后 0.5 秒内复测，连续 2 次才下结论
+                _nextWan = now + (suspect ? 250 : 400);   // 失败后快速复测，连续 2 次才下结论
                 if (_wanFail >= 2) return Verdict.NoInternet;
             }
 

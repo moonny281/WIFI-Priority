@@ -74,6 +74,8 @@ namespace WifiPriority.Services
         HashSet<string> _vis = new HashSet<string>();    // 上一轮可见（未过期）的列表内网络
         readonly Dictionary<string, long> _appeared = new Dictionary<string, long>();   // 从“不可见”变为“可见”的时间：刚出现的更高优先级网络免冷却、免确认
         bool _hunting;                                   // 有更高优先级的已保存网络当前不可见（或当前不可用 / 未连接）：引擎用更短间隔扫描
+        readonly List<string> _huntTargets = new List<string>();  // 当前正在猎取的更高优先级已保存 SSID（供定向扫描使用）
+        HashSet<string> _prevBlocked = new HashSet<string>();     // 上一轮处于 blocked/unusable 的 SSID：解除屏蔽即视为“重新出现”免冷却
         string _leftSsid;                                // 最近一次非程序发起断开前所在的网络
         long _scanDoneAt;
         long _attemptFailAt;        // 最近一次收到驱动“连接请求失败”通知的时间（0 = 没有）
@@ -104,6 +106,9 @@ namespace WifiPriority.Services
 
         /// <summary>引擎据此决定扫描间隔：true = 用更短的间隔扫描（热点一出现就能连上）。</summary>
         public bool Hunting => _hunting;
+
+        /// <summary>正在猎取的更高优先级已保存网络列表（用于定向 Probe 扫描）。</summary>
+        public IReadOnlyList<string> HuntTargets => _huntTargets;
 
         /// <summary>断线前所在的网络，在断线之后的扫描里没有任何接入点被更新过 = 它真的没了（热点被关），而不是用户手动换网。</summary>
         bool LeftGone(WifiState st)
@@ -332,17 +337,36 @@ namespace WifiPriority.Services
             bool IsBad(Cand c) => IsBadKey(c.Key, now) || (_noNet != null && c.Ssid == _noNet) || Blocked(c) || InBackoff(c)
                 || (cur == null && skipActive && c.Ssid == _skipSsid);
 
+            // 曾被判死或断线屏蔽的网络，一旦新扫描刷新其时间戳解除屏蔽（如热点关闭后缓存未过期就重开），
+            // 同样视为“刚重新出现”，享受免 8 秒冷却和免确认的立即切换通道。
+            {
+                var curBlocked = new HashSet<string>(cands.Where(c => Blocked(c) || InBackoff(c)).Select(c => c.Ssid));
+                foreach (var prevB in _prevBlocked)
+                    if (_vis.Contains(prevB) && !curBlocked.Contains(prevB))
+                        _appeared[prevB] = now;
+                _prevBlocked = curBlocked;
+            }
+
             var curCand = cands.Where(IsCurrent).OrderByDescending(c => c.Signal).FirstOrDefault();
             bool curListed = cur != null && pri.Contains(cur);
             bool curBad = curCand != null && IsBad(curCand);
             bool curOk = curCand != null && !curBad && curCand.Signal >= s.DownThreshold;
 
-            // 猎取模式：未连接 / 当前不可用，或者有更高优先级的已保存网络现在看不到（热点还没开）→ 引擎用更短间隔扫描
+            // 猎取模式：未连接 / 当前不可用，或者存在更高优先级的已保存网络尚未就绪（不可见、在缓存退避中、或信号暂未达标）
+            // → 引擎用更短间隔 + 定向扫描持续猎取
             {
                 int curIdx = cur != null ? pri.IndexOf(cur) : -1;
                 if (curIdx < 0) curIdx = pri.Count;
-                _hunting = cur == null || !curOk
-                    || pri.Take(curIdx).Any(pn => st.Profiles.Contains(pn) && !_vis.Contains(pn));
+                int upTh = Math.Max(s.UpThreshold, s.MinConnectSignal);
+                _huntTargets.Clear();
+                for (int hi = 0; hi < curIdx; hi++)
+                {
+                    string pn = pri[hi];
+                    if (!st.Profiles.Contains(pn)) continue;
+                    bool ready = _vis.Contains(pn) && cands.Any(c => c.Ssid == pn && !IsBad(c) && c.Signal >= upTh);
+                    if (!ready) _huntTargets.Add(pn);
+                }
+                _hunting = cur == null || !curOk || _huntTargets.Count > 0;
             }
 
             // 未连接，或当前（列表内）网络已经不行了：只要求候选 >= 回落阈值，避免卡在烂信号上

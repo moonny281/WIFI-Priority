@@ -102,6 +102,8 @@ pub struct Decider {
     vis: std::collections::HashSet<String>, // 上一轮可见（未过期）的列表内网络
     appeared: HashMap<String, i64>,         // 从“不可见”变为“可见”的时间：刚出现的更高优先级网络免冷却、免确认
     hunting: bool,                          // 有更高优先级的已保存网络当前不可见（或当前不可用 / 未连接）：引擎用更短的间隔扫描，等它一出现就连
+    hunt_targets: Vec<String>,              // 当前正在猎取的更高优先级已保存 SSID（供定向扫描使用）
+    prev_blocked: std::collections::HashSet<String>, // 上一轮处于 blocked/unusable 的 SSID：一旦扫描刷新解除屏蔽，即视为“重新出现”免冷却
     left_ssid: Option<String>,              // 最近一次非程序发起断开前所在的网络
     scan_done_at: i64,                      // 最近一次扫描完成的时间
     bad: BadMap,
@@ -221,6 +223,8 @@ impl Decider {
             vis: std::collections::HashSet::new(),
             appeared: HashMap::new(),
             hunting: false,
+            hunt_targets: Vec::new(),
+            prev_blocked: std::collections::HashSet::new(),
             left_ssid: None,
             scan_done_at: 0,
             bad: Arc::new(Mutex::new(HashMap::new())),
@@ -251,6 +255,11 @@ impl Decider {
     /// 引擎据此决定扫描间隔：true = 用更短的间隔扫描（热点一出现就能连上）。
     pub fn hunting(&self) -> bool {
         self.hunting
+    }
+
+    /// 正在猎取的更高优先级已保存网络列表（用于定向 Probe 扫描）。
+    pub fn hunt_targets(&self) -> &[String] {
+        &self.hunt_targets
     }
 
     /// 断线前所在的网络，在断线之后的扫描里没有任何接入点被更新过 = 它真的没了（热点被关），而不是用户手动换网。
@@ -487,17 +496,48 @@ impl Decider {
                 || blocked(c)
         };
 
+        // 曾被判死或断线屏蔽的网络，一旦新扫描刷新其时间戳解除屏蔽（如热点关闭后缓存未过期就重开），
+        // 同样视为“刚重新出现”，享受免 8 秒冷却和免确认的立即切换通道。
+        {
+            let cur_blocked: std::collections::HashSet<String> = cands
+                .iter()
+                .filter(|c| {
+                    blocked(c)
+                        || (!is_current(c) && unusable.get(&c.ssid).map_or(false, |u| unseen_since(c, u.dead_at, now)))
+                })
+                .map(|c| c.ssid.clone())
+                .collect();
+            for prev_b in &self.prev_blocked {
+                if self.vis.contains(prev_b) && !cur_blocked.contains(prev_b) {
+                    self.appeared.insert(prev_b.clone(), now);
+                }
+            }
+            self.prev_blocked = cur_blocked;
+        }
+
         let cur_signal: Option<i64> = cands.iter().filter(|c| is_current(c)).map(|c| c.signal).max();
         let cur_bad = cands.iter().filter(|c| is_current(c)).any(|c| is_bad(c));
         let cur_listed = cur.map(|c| pri.iter().any(|p| p == c)).unwrap_or(false);
         let cur_ok = cur_signal.map(|sg| !cur_bad && sg >= s.down_threshold).unwrap_or(false);
 
-        // 猎取模式：未连接 / 当前不可用，或者有更高优先级的已保存网络现在看不到（热点还没开）→ 引擎用更短间隔扫描
+        // 猎取模式：未连接 / 当前不可用，或者存在更高优先级的已保存网络尚未就绪（不可见、在缓存退避中、或信号暂未达标）
+        // → 引擎用更短间隔 + 定向扫描持续猎取
         {
             let cur_idx = cur.and_then(|c| pri.iter().position(|p| p == c)).unwrap_or(pri.len());
-            self.hunting = cur.is_none()
-                || !cur_ok
-                || pri.iter().take(cur_idx).any(|p| st.profiles.contains(p) && !self.vis.contains(p));
+            let up_th = s.up_threshold.max(s.min_connect_signal);
+            let mut targets: Vec<String> = Vec::new();
+            for p in pri.iter().take(cur_idx) {
+                if !st.profiles.contains(p) {
+                    continue;
+                }
+                let ready = self.vis.contains(p)
+                    && cands.iter().any(|c| &c.ssid == p && !is_bad(c) && c.signal >= up_th);
+                if !ready {
+                    targets.push(p.clone());
+                }
+            }
+            self.hunt_targets = targets;
+            self.hunting = cur.is_none() || !cur_ok || !self.hunt_targets.is_empty();
         }
 
         // 未连接，或当前（列表内）网络已经不行了：只要求候选 >= 回落阈值，避免卡在烂信号上

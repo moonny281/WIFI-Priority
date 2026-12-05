@@ -245,20 +245,24 @@ impl Client {
     }
 
     /// 定向扫描某个 SSID（发送指向该 SSID 的探测请求）：比泛扫描更快，也能发现隐藏/弱信号网络。
-    pub fn scan_directed(&self, ssid: &str) {
+    pub fn scan_directed(&self, ssid: &str) -> bool {
         let bytes = ssid.as_bytes();
         if bytes.is_empty() || bytes.len() > 32 {
-            return;
+            return false;
         }
         // DOT11_SSID：uSSIDLength(4) + ucSSID[32]
         let mut buf = [0u8; 36];
         buf[0..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
         buf[4..4 + bytes.len()].copy_from_slice(bytes);
+        let mut any = false;
         for g in &self.ifaces {
             unsafe {
-                WlanScan(self.h, g.as_ptr(), buf.as_mut_ptr() as *mut c_void, null_mut(), null_mut());
+                if WlanScan(self.h, g.as_ptr(), buf.as_mut_ptr() as *mut c_void, null_mut(), null_mut()) == 0 {
+                    any = true;
+                }
             }
         }
+        any
     }
 
     fn refresh_profiles(&mut self, g: &[u8; 16]) {
