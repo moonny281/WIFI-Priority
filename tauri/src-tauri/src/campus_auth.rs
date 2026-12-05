@@ -487,12 +487,12 @@ fn run_http_auth(cfg: &CampusAuthConfig, if_index: u32) -> Result<String, String
         return Ok(format!("HTTP {}，匹配关键字“{}”", status, kw));
     }
 
-    // 0 ms 立即首检，随后快速退避（120 / 200 / 350 / 500 ms），缩短认证确认延迟
-    for delay_ms in [0u64, 120, 200, 350, 500] {
+    // 0 ms 立即首检 + 200 ms 复检（350 ms 超时）：成功时毫秒级放行，若接口失效则 <= 0.9 秒快速回退至 WebView2
+    for delay_ms in [0u64, 200] {
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        if check_wan_fast(if_index, 450) {
+        if check_wan_fast(if_index, 350) {
             return Ok(format!("HTTP {}，公网已连通", status));
         }
     }

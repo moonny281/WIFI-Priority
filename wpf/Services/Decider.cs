@@ -359,12 +359,16 @@ namespace WifiPriority.Services
                 if (curIdx < 0) curIdx = pri.Count;
                 int upTh = Math.Max(s.UpThreshold, s.MinConnectSignal);
                 _huntTargets.Clear();
-                for (int hi = 0; hi < curIdx; hi++)
+                // 仅在“当前已稳定连接”时才生成定向猎取目标；未连接或当前网络不可用时清空，确保引擎执行全信道扫描快速发现回退网络
+                if (cur != null && curOk)
                 {
-                    string pn = pri[hi];
-                    if (!st.Profiles.Contains(pn)) continue;
-                    bool ready = _vis.Contains(pn) && cands.Any(c => c.Ssid == pn && !IsBad(c) && c.Signal >= upTh);
-                    if (!ready) _huntTargets.Add(pn);
+                    for (int hi = 0; hi < curIdx; hi++)
+                    {
+                        string pn = pri[hi];
+                        if (!st.Profiles.Contains(pn)) continue;
+                        bool ready = _vis.Contains(pn) && cands.Any(c => c.Ssid == pn && !IsBad(c) && c.Signal >= upTh);
+                        if (!ready) _huntTargets.Add(pn);
+                    }
                 }
                 _hunting = cur == null || !curOk || _huntTargets.Count > 0;
             }

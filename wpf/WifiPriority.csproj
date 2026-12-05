@@ -9,7 +9,7 @@
     <Nullable>disable</Nullable>
     <AssemblyName>WifiPriority</AssemblyName>
     <RootNamespace>WifiPriority</RootNamespace>
-    <Version>1.3.4</Version>
+    <Version>1.3.5</Version>
     <!-- 版本号唯一来源：仓库根目录的 VERSION 文件（CI 也读它） -->
     <Version Condition="Exists('$(MSBuildThisFileDirectory)..\VERSION')">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\VERSION').Trim())</Version>
     <Product>WiFi Priority</Product>

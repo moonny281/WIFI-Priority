@@ -30,6 +30,7 @@ namespace WifiPriority.Services
         DateTime _pausedUntil = DateTime.MinValue;
         long _lastScanAt = -100000;
         volatile bool _scanBusy;
+        volatile bool _lastScanDirected; // 上一次发出的是定向扫描：完成时不推进 BssFreshness，避免把其他网络误标成 stale
         int _huntRr;              // 猎取模式定向扫描 / 全信道扫描交替计数
         string _lastSig = "";
         long _lastPublishAt;
@@ -121,8 +122,8 @@ namespace WifiPriority.Services
 
         void OnWlanEvent(uint code)
         {
-            if (code == 7 || code == 8) _scanBusy = false;   // 扫描完成 / 失败
-            if (code == 7) { _fresh.ScanDone(Now); _dec.NoteScanDone(Now); }   // 断线后用它判断原网络是不是真的没了（热点被关）
+            if (code == 7 && !_lastScanDirected) { _fresh.ScanDone(Now); _dec.NoteScanDone(Now); }   // 仅全信道扫描完成时推进新鲜度与断线判断
+            if (code == 7 || code == 8) { _scanBusy = false; _lastScanDirected = false; }            // 扫描完成 / 失败
             // 断线类通知（ACM disconnecting/disconnected、MSM disassociating/disconnected）：300 ms 后立刻扫描一次，
             // 马上知道刚才的网络还在不在、下一个网络是否可用。延后 300 ms 是为了不打断用户手动换网的关联过程。
             if (code == 20 || code == 21 || code == (WlanClient.MsmFlag | 9) || code == (WlanClient.MsmFlag | 10)) _scanAsapAt = Now + 120;
@@ -165,9 +166,8 @@ namespace WifiPriority.Services
         void StartScanIfDue(long now)
         {
             bool asap = _scanAsapAt != 0 && now >= _scanAsapAt;
-            // 链路监视判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受 _linkSuspect / 扫描间隔 / “正在连接”保护限制
+            // 链路监视判死当前网络后置位：先读取而不清除，避免被下方 _scanBusy 提前返回时把紧急标志吞掉
             bool urgent = _urgentScan;
-            _urgentScan = false;
             // 仅非紧急情况下，链路监视怀疑当前连接正在断线时短暂停扫，避免干扰驱动处理断线
             if (!urgent && !asap && _linkSuspect) return;
             long normalGap = _s.ScanIntervalSec <= 0 ? 400 : _s.ScanIntervalSec * 1000L;
@@ -180,25 +180,29 @@ namespace WifiPriority.Services
             // 有些网卡驱动在关联过程中被扫描打断会直接报“无法连接网络”（手机热点响应慢，更容易中招）。
             if (!urgent && _connectingSeenAt != 0 && now - _connectingSeenAt < 2000) return;
             if (_dec.ActiveTarget != null) return;
-            if (_scanBusy && now - _lastScanAt < 2500) return;      // 上一次扫描还没完成（2.5 秒兜底，防止驱动丢 ACM 7 通知导致长卡顿）
+            if (_scanBusy && now - _lastScanAt < 2500) return;      // 上一次扫描还没完成；urgent/asap 保留不清除，等 ACM 7 到达立刻补扫
             _lastScanAt = now;
+            if (urgent) _urgentScan = false;
             if (asap) _scanAsapAt = 0;
             bool ok;
+            bool directed = false;
             var targets = _dec.HuntTargets;
             if (!urgent && !asap && _dec.Hunting && targets.Count > 0)
             {
                 bool useDirected = (_huntRr % 2) == 0;
                 int idx = (_huntRr / 2) % targets.Count;
-                _huntRr = unchecked(_huntRr + 1);
+                _huntRr = (_huntRr + 1) & 0x3fffffff;
                 if (useDirected)
                 {
                     ok = _wlan.ScanDirected(targets[idx]);
-                    if (!ok) ok = _wlan.Scan();
+                    if (ok) directed = true;
+                    else ok = _wlan.Scan();
                 }
                 else ok = _wlan.Scan();
             }
             else ok = _wlan.Scan();
             _scanBusy = ok;   // 请求没被接受就不会有“扫描完成”通知，别挂着空等
+            _lastScanDirected = ok && directed;
         }
 
         /// <summary>确保“当前连接”出现在附近网络里，并以网卡上报的信号为准。</summary>

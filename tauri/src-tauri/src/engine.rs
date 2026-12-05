@@ -96,6 +96,7 @@ struct Engine<H: Host> {
     last_scan_at: i64,
     connecting_seen_at: i64, // 最近一次看到“正在连接”的时间
     scan_busy: bool,
+    last_scan_directed: bool, // 上一次发出的是定向扫描：完成时不推进 Freshness，避免把其他网络误标成 stale
     hunt_rr: usize, // 猎取模式定向扫描 / 全信道扫描交替计数
     last_sig: u64, // 状态指纹（哈希）：每个 tick 都比较，不再拼接大字符串
     last_pub_at: i64,
@@ -124,6 +125,7 @@ impl<H: Host> Engine<H> {
             last_scan_at: -100_000,
             connecting_seen_at: 0,
             scan_busy: false,
+            last_scan_directed: false,
             hunt_rr: 0,
             last_sig: 0,
             last_pub_at: 0,
@@ -183,12 +185,16 @@ impl<H: Host> Engine<H> {
     }
 
     fn note(&mut self, code: u32) {
+        if code == 7 {
+            // 仅全信道扫描完成时推进 Freshness 与断线验证；定向扫描只刷新单个 SSID，绝不能把备选网络标旧
+            if !self.last_scan_directed {
+                self.fresh.scan_done(now_ms());
+                self.dec.note_scan_done(now_ms()); // 断线后用它判断原网络是不是真的没了（热点被关）
+            }
+        }
         if code == 7 || code == 8 {
             self.scan_busy = false; // 扫描完成 / 失败
-        }
-        if code == 7 {
-            self.fresh.scan_done(now_ms());
-            self.dec.note_scan_done(now_ms()); // 断线后用它判断原网络是不是真的没了（热点被关）
+            self.last_scan_directed = false;
         }
         // 断线类通知（ACM disconnecting/disconnected、MSM disassociating/disconnected）：300 ms 后立刻扫描一次，
         // 马上知道刚才的网络还在不在、下一个网络是否可用。延后 300 ms 是为了不打断用户手动换网的关联过程。
@@ -218,8 +224,8 @@ impl<H: Host> Engine<H> {
         let now = now_ms();
         let asap_at = self.sh.scan_asap.load(std::sync::atomic::Ordering::Relaxed);
         let asap = asap_at != 0 && now >= asap_at;
-        // 链路监视线程判死当前网络后置位：此时当前连接已经是死的，立刻扫描，不受 link_suspect / 扫描间隔 / “正在连接”保护限制
-        let urgent = self.sh.urgent_scan.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // 链路监视线程判死当前网络后置位：先读取而不清除，避免被下方 scan_busy 提前返回时把紧急标志吞掉
+        let urgent = self.sh.urgent_scan.load(std::sync::atomic::Ordering::Relaxed);
         // 仅非紧急情况下，链路监视怀疑当前连接正在断线时短暂停扫，避免干扰驱动处理断线
         if !urgent && !asap && self.sh.link_suspect.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -245,13 +251,17 @@ impl<H: Host> Engine<H> {
             return;
         }
         if self.scan_busy && now - self.last_scan_at < 2500 {
-            return; // 上一次扫描还没完成（2.5 秒兜底，防止驱动丢 ACM 7 通知导致长卡顿）
+            return; // 上一次扫描还没完成；urgent/asap 保留不清除，等 ACM 7 到达立刻补扫
         }
         self.last_scan_at = now;
+        if urgent {
+            self.sh.urgent_scan.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if asap {
             self.sh.scan_asap.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         let mut ok = false;
+        let mut directed = false;
         if let Some(c) = &self.client {
             let targets = self.dec.hunt_targets();
             if !urgent && !asap && self.dec.hunting() && !targets.is_empty() {
@@ -260,7 +270,9 @@ impl<H: Host> Engine<H> {
                 self.hunt_rr = self.hunt_rr.wrapping_add(1);
                 if use_directed {
                     ok = c.scan_directed(&targets[idx]);
-                    if !ok {
+                    if ok {
+                        directed = true;
+                    } else {
                         ok = c.scan();
                     }
                 } else {
@@ -272,6 +284,7 @@ impl<H: Host> Engine<H> {
         }
         // 请求没被接受就不会有“扫描完成”通知，别把 scan_busy 挂着空等
         self.scan_busy = ok;
+        self.last_scan_directed = ok && directed;
     }
 
     /// 一轮：读状态 → 决策 → 执行。返回下一轮前的等待毫秒数。

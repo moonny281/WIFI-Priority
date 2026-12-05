@@ -526,14 +526,17 @@ impl Decider {
             let cur_idx = cur.and_then(|c| pri.iter().position(|p| p == c)).unwrap_or(pri.len());
             let up_th = s.up_threshold.max(s.min_connect_signal);
             let mut targets: Vec<String> = Vec::new();
-            for p in pri.iter().take(cur_idx) {
-                if !st.profiles.contains(p) {
-                    continue;
-                }
-                let ready = self.vis.contains(p)
-                    && cands.iter().any(|c| &c.ssid == p && !is_bad(c) && c.signal >= up_th);
-                if !ready {
-                    targets.push(p.clone());
+            // 仅在“当前已稳定连接”时才生成定向猎取目标；未连接或当前网络不可用时清空，确保引擎执行全信道扫描快速发现回退网络
+            if cur.is_some() && cur_ok {
+                for p in pri.iter().take(cur_idx) {
+                    if !st.profiles.contains(p) {
+                        continue;
+                    }
+                    let ready = self.vis.contains(p)
+                        && cands.iter().any(|c| &c.ssid == p && !is_bad(c) && c.signal >= up_th);
+                    if !ready {
+                        targets.push(p.clone());
+                    }
                 }
             }
             self.hunt_targets = targets;

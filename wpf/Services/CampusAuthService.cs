@@ -507,15 +507,15 @@ namespace WifiPriority.Services
             if (kw.Length > 0 && respText.Contains(kw, StringComparison.Ordinal))
                 return (true, $"HTTP {code}，匹配关键字“{kw}”");
 
-            // 0 ms 立即首检，随后快速退避（120 / 200 / 350 / 500 ms）
-            foreach (int delayMs in new[] { 0, 120, 200, 350, 500 })
+            // 0 ms 立即首检 + 200 ms 复检（350 ms 超时）：成功时毫秒级放行，若接口失效则 <= 0.9 秒快速回退至 WebView2
+            foreach (int delayMs in new[] { 0, 200 })
             {
                 if (ct.IsCancellationRequested) break;
                 if (delayMs > 0)
                 {
                     try { await Task.Delay(delayMs, ct); } catch { break; }
                 }
-                if (await CheckWanAsync(ifIndex, 450)) return (true, $"HTTP {code}，公网已连通");
+                if (await CheckWanAsync(ifIndex, 350)) return (true, $"HTTP {code}，公网已连通");
             }
             return (false, kw.Length > 0 ? $"HTTP {code}，响应未包含“{kw}”且公网仍不通" : $"HTTP {code}，公网仍未连通");
         }
