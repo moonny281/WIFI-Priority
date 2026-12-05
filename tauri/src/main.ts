@@ -409,11 +409,12 @@ function priorityStatus(ssid: string): { text: string; signal: number } {
 }
 
 function renderPriority(): void {
-  if (dragging || !settings) return;
+  const cur = settings;
+  if (dragging || !cur) return;
   const list = $('#pri-list');
   syncList(
     list,
-    settings.Priorities,
+    cur.Priorities,
     (s) => s,
     (s) => {
       const el = document.createElement('div');
@@ -426,18 +427,19 @@ function renderPriority(): void {
       return el;
     },
     (el, s) => {
-      const i = settings.Priorities.indexOf(s);
+      const i = cur.Priorities.indexOf(s);
       const p = priorityStatus(s);
       setText(el.querySelector('.rank'), String(i + 1));
       setText(el.querySelector('.st'), p.text);
       setBars(el.querySelector('.bs'), p.signal);
     },
   );
-  $('#pri-empty').classList.toggle('hidden', settings.Priorities.length > 0);
+  $('#pri-empty').classList.toggle('hidden', cur.Priorities.length > 0);
 }
 
 function renderNearby(): void {
-  if (!settings) return;
+  const cur = settings;
+  if (!cur) return;
   const list = $('#near-list');
   const items: Nearby[] = status ? status.nearby : [];
   syncList(
@@ -455,7 +457,7 @@ function renderNearby(): void {
     },
     (el, n) => {
       const st = status as Status;
-      const inList = settings.Priorities.includes(n.ssid);
+      const inList = cur.Priorities.includes(n.ssid);
       setText(el.querySelector('.bands'), n.bands);
       setText(el.querySelector('.saved'), st.connected && st.ssid === n.ssid ? '已连接' : hasProfile(n.ssid) ? '已保存' : '未保存');
       setBars(el.querySelector('.bs'), n.signal);
@@ -554,10 +556,11 @@ async function patchCampus(p: Partial<CampusAuthConfig>): Promise<void> {
 }
 
 function syncSettingsUi(): void {
-  if (!settings) return;
+  const cur = settings;
+  if (!cur) return;
   document.querySelectorAll<HTMLElement>('[data-setting]').forEach((el) => {
     const key = el.dataset.setting as keyof Settings;
-    const val = settings[key];
+    const val = cur[key];
     if (el instanceof HTMLInputElement) {
       if (el.type === 'checkbox') el.checked = Boolean(val);
       else if (document.activeElement !== el) el.value = String(val);
@@ -569,11 +572,11 @@ function syncSettingsUi(): void {
       el.querySelectorAll<HTMLButtonElement>('button').forEach((b) => b.classList.toggle('on', b.dataset.value === String(val)));
     }
   });
-  setText($('#ov-opacity-text'), `${Math.round(settings.OverlayOpacity * 100)}%`);
-  setText($('#ov-scale-text'), `${Math.round(settings.OverlayScale * 100)}%`);
+  setText($('#ov-opacity-text'), `${Math.round(cur.OverlayOpacity * 100)}%`);
+  setText($('#ov-scale-text'), `${Math.round(cur.OverlayScale * 100)}%`);
   setText($('#band-hint'), bandHint());
   syncCampusUi();
-  applyTheme(settings.Theme);
+  applyTheme(cur.Theme);
 }
 
 let rafId: number | null = null;
@@ -714,8 +717,9 @@ function wire(): void {
     const ssid = $<HTMLInputElement>('#new-ssid').value.trim();
     const pwd = $<HTMLInputElement>('#new-pwd').value;
     if (!ssid) return hint('请先输入网络名称。');
-    if (!settings) return;
-    if (settings.Priorities.includes(ssid)) return hint('该网络已在列表中。');
+    const cur = settings;
+    if (!cur) return;
+    if (cur.Priorities.includes(ssid)) return hint('该网络已在列表中。');
     if (pwd) {
       hint('正在保存网络配置…');
       try {
@@ -724,7 +728,7 @@ function wire(): void {
         return hint(String(err));
       }
     }
-    await patch({ Priorities: [...settings.Priorities, ssid] });
+    await patch({ Priorities: [...(settings?.Priorities ?? cur.Priorities), ssid] });
     $<HTMLInputElement>('#new-ssid').value = '';
     $<HTMLInputElement>('#new-pwd').value = '';
     hint(pwd ? '已保存并加入优先级列表。' : '已加入优先级列表。');
