@@ -235,9 +235,6 @@ namespace WifiPriority.Services
             long msScan = 0, msRead = 0;
             if (_native)
             {
-                var tS = Stopwatch.StartNew();
-                StartScanIfDue(Now);
-                msScan = tS.ElapsedMilliseconds;
                 var tR = Stopwatch.StartNew();
                 st = _wlan.ReadState();
                 msRead = tR.ElapsedMilliseconds;
@@ -269,7 +266,19 @@ namespace WifiPriority.Services
             foreach (var l in dec.Logs) Log?.Invoke(l);
             if (dec.PauseMinutes > 0) _pausedUntil = DateTime.Now.AddMinutes(dec.PauseMinutes);
 
-            if (dec.Connect != null) await ExecuteAsync(dec.Connect, t0);
+            if (dec.Connect != null)
+            {
+                // 已有明确的切换/回退目标：立刻发起连接，清掉待发扫描，绝不先发 WlanScan 抢占射频阻塞 WlanConnect
+                _urgentScan = false;
+                _scanAsapAt = 0;
+                await ExecuteAsync(dec.Connect, t0);
+            }
+            else if (_native)
+            {
+                var tS = Stopwatch.StartNew();
+                StartScanIfDue(Now);
+                msScan = tS.ElapsedMilliseconds;
+            }
 
             // 本轮耗时异常：说明 WLAN 服务 / 驱动在阻塞（常见于热点刚关、驱动在处理断线的时候）。这段时间引擎无法决策，
             // 即使链路监视已经判死也要等这一轮结束才能回落——把每一段的耗时写出来，才能知道是哪个调用卡住了。
@@ -277,6 +286,7 @@ namespace WifiPriority.Services
                 Log?.Invoke($"本轮处理耗时 {t0.ElapsedMilliseconds} ms（启动扫描 {msScan} / 读取状态 {msRead} / 决策与执行 {tD.ElapsedMilliseconds}）——WLAN 服务或驱动响应慢，这段时间无法决策");
 
             Publish(st, dec.Connect != null);
+            if (_native && !st.Connected && !st.Connecting && _dec.ActiveTarget == null) return 50;
             // 稳定状态（连着、没在切换、没有在等更高优先级的网络出现）降到 500 ms：事件（通知）依然立刻唤醒
             bool calm = st.Connected && !st.Connecting && !_dec.Hunting && _dec.ActiveTarget == null;
             return _native ? (calm ? 500 : 250) : Math.Max(3000, _s.ScanIntervalSec * 1000);

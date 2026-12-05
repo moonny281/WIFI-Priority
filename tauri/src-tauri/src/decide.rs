@@ -564,7 +564,18 @@ impl Decider {
         };
 
         order(&mut cands, policy, prefer24);
-        let best_opt = cands.iter().find(|c| usable(c));
+        let fallback_cands: Vec<Cand>;
+        let mut best_opt = cands.iter().find(|c| usable(c));
+        // 回退场景（已断开或当前网络不可用）：若 stale_filter 过滤后无可用候选，则放宽缓存过期过滤直接尝试已保存的下一级网络，
+        // 避免信号消失后还要傻等一轮完整扫描确认（仍受 is_bad / block_at / unusable 保护，绝不回连已死热点）
+        if relaxed && s.stale_filter && best_opt.map_or(true, |b| is_current(b)) {
+            let mut fb_list = build_cands(st, &pri, policy, false);
+            order(&mut fb_list, policy, prefer24);
+            fallback_cands = fb_list;
+            if let Some(fb) = fallback_cands.iter().find(|c| !is_current(c) && usable(c)) {
+                best_opt = Some(fb);
+            }
+        }
 
 
         // 诊断：排在当前网络前面的候选被挡住时，说明原因（同一原因 30 秒最多一条），免得用户看不出“为什么没切”
@@ -667,9 +678,9 @@ impl Decider {
             self.pending_last_seen = now;
             let wait_confirm = now - self.pending_since < s.confirm_ms.max(0);
             let cooling = (cur_ok || !cur_listed) && now - self.last_switch < s.cooldown_sec.max(0) * 1000;
-            // 链路监视已经用多层证据确认当前网络不可用：这是确凿的结论，不是信号抖动，不需要再等确认时间
-            let confirmed_dead = cur.is_some() && no_net.as_deref() == cur;
-            if (wait_confirm || cooling) && !appeared_recent && !confirmed_dead {
+            // 当前网络已不可用或信号已消失/跌破回落阈值：立即回退，不等确认时间
+            let instant_fallback = cur.is_some() && (!cur_ok || no_net.as_deref() == cur);
+            if (wait_confirm || cooling) && !appeared_recent && !instant_fallback {
                 return d;
             }
         }

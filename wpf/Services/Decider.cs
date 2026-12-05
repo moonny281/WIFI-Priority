@@ -400,6 +400,14 @@ namespace WifiPriority.Services
 
             var ordered = Order(cands, policy, prefer24).ToList();
             var best = ordered.FirstOrDefault(Usable);
+            // 回退场景（已断开或当前网络不可用）：若 StaleFilter 过滤后无可用候选，则放宽缓存过期过滤直接尝试已保存的下一级网络，
+            // 避免信号消失后还要傻等一轮完整扫描确认（仍受 IsBad / Blocked / InBackoff 保护，绝不回连已死热点）
+            if (relaxed && s.StaleFilter && (best == null || IsCurrent(best)))
+            {
+                var fbOrdered = Order(BuildCands(st, pri, policy, false), policy, prefer24).ToList();
+                var fb = fbOrdered.FirstOrDefault(c => !IsCurrent(c) && Usable(c));
+                if (fb != null) best = fb;
+            }
 
             // 诊断：排在当前网络前面的候选被挡住时，说明原因（30 秒最多一条），免得用户看不出“为什么没切”
             bool held = best == null || IsCurrent(best);
@@ -463,9 +471,9 @@ namespace WifiPriority.Services
                 _pendingLastSeen = now;
                 bool waitConfirm = now - _pendingSince < Math.Max(0, s.ConfirmMs);
                 bool cooling = (curOk || !curListed) && now - _lastSwitch < Math.Max(0, s.CooldownSec) * 1000L;
-                // 链路监视已经用多层证据确认当前网络不可用：这是确凿的结论，不是信号抖动，不需要再等确认时间
-                bool confirmedDead = cur != null && _noNet == cur;
-                if ((waitConfirm || cooling) && !appearedRecent && !confirmedDead) return d;
+                // 当前网络已不可用或信号已消失/跌破回落阈值：立即回退，不等确认时间
+                bool instantFallback = cur != null && (!curOk || _noNet == cur);
+                if ((waitConfirm || cooling) && !appearedRecent && !instantFallback) return d;
             }
 
             string fromLabel = cur == null ? null : Label(cur, st.CurBand);

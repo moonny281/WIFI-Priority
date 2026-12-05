@@ -295,9 +295,6 @@ impl<H: Host> Engine<H> {
         let mut st_opt: Option<WifiState> = None;
         let (mut ms_scan, mut ms_read) = (0u128, 0u128);
         if self.native_ok {
-            let t_s = Instant::now();
-            self.start_scan_if_due(&s);
-            ms_scan = t_s.elapsed().as_millis();
             let t_r = Instant::now();
             if let Some(c) = self.client.as_mut() {
                 st_opt = c.read_state();
@@ -356,7 +353,14 @@ impl<H: Host> Engine<H> {
         }
         let switched = dec.connect.is_some();
         if let Some(plan) = dec.connect {
+            // 已有明确的切换/回退目标：立刻发起连接，清掉待发扫描，绝不先发 WlanScan 抢占射频阻塞 WlanConnect
+            self.sh.urgent_scan.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.sh.scan_asap.store(0, std::sync::atomic::Ordering::Relaxed);
             self.execute(&plan, t0);
+        } else if self.native_ok {
+            let t_s = Instant::now();
+            self.start_scan_if_due(&s);
+            ms_scan = t_s.elapsed().as_millis();
         }
         // 本轮耗时异常：说明 WLAN 服务 / 驱动在阻塞（常见于热点刚关、驱动在处理断线的时候）。这段时间引擎无法决策，
         // 即使链路监视已经判死也要等这一轮结束才能回落——把每一段的耗时写出来，才能知道是哪个调用卡住了。
@@ -382,7 +386,9 @@ impl<H: Host> Engine<H> {
                 && !self.dec.hunting()
                 && self.dec.active_target().is_none()
                 && !self.sh.main_open.load(std::sync::atomic::Ordering::Relaxed);
-            if calm {
+            if !st.connected && !st.connecting && self.dec.active_target().is_none() {
+                50
+            } else if calm {
                 500
             } else {
                 250
